@@ -4,7 +4,10 @@ import assert from 'node:assert/strict';
 import { onRequest as apiMiddleware } from '../functions/api/_middleware.js';
 import { onRequest as healthHandler } from '../functions/api/health.js';
 import { onRequest as catchAllHandler } from '../functions/api/[[path]].js';
-import { readValidatedJsonBody } from '../functions/api/_lib/validation.js';
+import {
+  readValidatedJsonBody,
+  validateNoBodyOnSafeMethod
+} from '../functions/api/_lib/validation.js';
 import { ApiError } from '../functions/api/_lib/errors.js';
 
 function createTestContext(request, env = {}, routeHandler = healthHandler) {
@@ -20,6 +23,8 @@ function createTestContext(request, env = {}, routeHandler = healthHandler) {
 
 test('GET /api/health returns consistent success JSON and security headers', async () => {
   const req = new Request('https://imagevault.pages.dev/api/health', { method: 'GET' });
+  assert.equal(req.body, null);
+
   const res = await createTestContext(req, {
     APP_ENV: 'production',
     ALLOWED_ORIGIN: 'https://imagevault.pages.dev'
@@ -41,6 +46,15 @@ test('GET /api/health returns consistent success JSON and security headers', asy
   assert.equal(body.meta.step, '2.2');
 });
 
+test('GET /api/health accepts explicit Content-Length: 0 without body', async () => {
+  const req = new Request('https://imagevault.pages.dev/api/health', {
+    method: 'GET',
+    headers: { 'Content-Length': '0' }
+  });
+  const res = await createTestContext(req);
+  assert.equal(res.status, 200);
+});
+
 test('POST /api/health is rejected with 405 Method Not Allowed', async () => {
   const req = new Request('https://imagevault.pages.dev/api/health', { method: 'POST' });
   const res = await createTestContext(req);
@@ -54,23 +68,58 @@ test('POST /api/health is rejected with 405 Method Not Allowed', async () => {
   assert.equal(body.error.code, 'METHOD_NOT_ALLOWED');
 });
 
-test('Invalid requests are rejected safely with 400 / 413 / 415', async () => {
-  // Unknown query parameter
+test('GET /api/health rejects body-indicating headers with 400 INVALID_REQUEST', async () => {
+  const getWithLengthReq = new Request('https://imagevault.pages.dev/api/health', {
+    method: 'GET',
+    headers: { 'Content-Length': '12' }
+  });
+  const getWithLengthRes = await createTestContext(getWithLengthReq);
+  assert.equal(getWithLengthRes.status, 400);
+  const lengthBody = await getWithLengthRes.json();
+  assert.equal(lengthBody.error.code, 'INVALID_REQUEST');
+
+  const invalidLengthReq = new Request('https://imagevault.pages.dev/api/health', {
+    method: 'GET',
+    headers: { 'Content-Length': 'abc' }
+  });
+  const invalidLengthRes = await createTestContext(invalidLengthReq);
+  assert.equal(invalidLengthRes.status, 400);
+  const invalidLengthBody = await invalidLengthRes.json();
+  assert.equal(invalidLengthBody.error.code, 'INVALID_REQUEST');
+
+  const transferEncodingReq = new Request('https://imagevault.pages.dev/api/health', {
+    method: 'GET',
+    headers: { 'Transfer-Encoding': 'chunked' }
+  });
+  const transferEncodingRes = await createTestContext(transferEncodingReq);
+  assert.equal(transferEncodingRes.status, 400);
+  const teBody = await transferEncodingRes.json();
+  assert.equal(teBody.error.code, 'INVALID_REQUEST');
+});
+
+test('validateNoBodyOnSafeMethod rejects a real Web Request carrying a body stream without consuming it', () => {
+  // Standard WHATWG Fetch forbids constructing `new Request(url, { method: 'GET', body })`,
+  // so we verify the `request.body !== null` stream guard directly using a genuine Web Request body stream.
+  const reqWithStream = new Request('https://imagevault.pages.dev/api/health', {
+    method: 'POST',
+    body: 'unexpected-payload'
+  });
+
+  assert.notEqual(reqWithStream.body, null);
+  assert.throws(
+    () => validateNoBodyOnSafeMethod(reqWithStream),
+    (err) => err instanceof ApiError && err.status === 400 && err.code === 'INVALID_REQUEST'
+  );
+  assert.equal(reqWithStream.bodyUsed, false);
+});
+
+test('Invalid query and JSON payload requests are rejected safely with 400 / 413 / 415', async () => {
   const badQueryReq = new Request('https://imagevault.pages.dev/api/health?debug=true', { method: 'GET' });
   const badQueryRes = await createTestContext(badQueryReq);
   assert.equal(badQueryRes.status, 400);
   const badQueryBody = await badQueryRes.json();
   assert.equal(badQueryBody.error.code, 'INVALID_QUERY');
 
-  // GET request claiming Content-Length > 0
-  const getBodyReq = new Request('https://imagevault.pages.dev/api/health', {
-    method: 'GET',
-    headers: { 'Content-Length': '12' }
-  });
-  const getBodyRes = await createTestContext(getBodyReq);
-  assert.equal(getBodyRes.status, 400);
-
-  // Wrong Content-Type on JSON validator
   const badCtReq = new Request('https://imagevault.pages.dev/api/health', {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
@@ -81,7 +130,6 @@ test('Invalid requests are rejected safely with 400 / 413 / 415', async () => {
     (err) => err instanceof ApiError && err.status === 415 && err.code === 'UNSUPPORTED_MEDIA_TYPE'
   );
 
-  // Oversized JSON payload
   const bigReq = new Request('https://imagevault.pages.dev/api/health', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -92,7 +140,6 @@ test('Invalid requests are rejected safely with 400 / 413 / 415', async () => {
     (err) => err instanceof ApiError && err.status === 413 && err.code === 'PAYLOAD_TOO_LARGE'
   );
 
-  // Malformed JSON
   const malformedReq = new Request('https://imagevault.pages.dev/api/health', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
