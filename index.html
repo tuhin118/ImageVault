@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
   <title>ImageVault — Personal Media Vault</title>
   <meta name="description" content="ImageVault v1.0 — Lightweight futuristic mobile-first PWA for fast image staging and vault management.">
   <meta name="theme-color" content="#05070A">
@@ -133,9 +133,7 @@
               </div>
             </div>
 
-            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Local storage usage">
-              <div id="stat-storage-bar" class="progress-fill"></div>
-            </div>
+            <progress id="stat-storage-bar" class="vault-progress" max="100" value="0" aria-label="Local storage usage"></progress>
             <p id="stat-storage-note" class="helper-text">Calculating device storage estimate...</p>
           </article>
 
@@ -168,9 +166,7 @@
                 <span id="upload-progress-text">Processing...</span>
                 <span id="upload-progress-percent">0%</span>
               </div>
-              <div class="progress-track">
-                <div id="upload-progress-bar" class="progress-fill"></div>
-              </div>
+              <progress id="upload-progress-bar" class="vault-progress" max="100" value="0" aria-label="Image staging progress"></progress>
             </div>
           </article>
 
