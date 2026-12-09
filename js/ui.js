@@ -51,13 +51,14 @@ export function renderStorageStats(stats) {
   progressTrack.setAttribute('aria-valuenow', String(Math.round(stats.percent)));
 
   const note = document.getElementById('stat-storage-note');
+  const breakdown = `Originals: ${formatBytes(stats.originalBytes)} • Previews/Thumbs: ${formatBytes(stats.derivativeBytes)}.`;
   if (stats.quotaBytes) {
     const totalBrowser = stats.browserUsageBytes !== null
-      ? `Total origin usage: ${formatBytes(stats.browserUsageBytes)} of ${formatBytes(stats.quotaBytes)}.`
-      : `Browser origin limit: ${formatBytes(stats.quotaBytes)}.`;
-    note.textContent = `${totalBrowser} Cloud R2 storage will connect in Phase 2.`;
+      ? `Origin usage: ${formatBytes(stats.browserUsageBytes)} / ${formatBytes(stats.quotaBytes)}.`
+      : `Browser quota: ${formatBytes(stats.quotaBytes)}.`;
+    note.textContent = `${breakdown} ${totalBrowser} Cloud R2 connects in Phase 2.`;
   } else {
-    note.textContent = 'Browser quota estimate not exposed on this device. Cloud R2 connects in Phase 2.';
+    note.textContent = `${breakdown} Cloud R2 connects in Phase 2.`;
   }
 }
 
@@ -92,7 +93,8 @@ function createMediaCard(item, onSelectItem) {
 
   const metaEl = document.createElement('span');
   metaEl.className = 'media-meta';
-  metaEl.textContent = `${item.width}×${item.height} • ${formatBytes(item.originalSize)}`;
+  const gifPrefix = item.isAnimatedGif ? 'GIF • ' : '';
+  metaEl.textContent = `${gifPrefix}${item.width}×${item.height} • ${formatBytes(item.originalSize)}`;
 
   info.append(nameEl, metaEl);
   card.append(thumbWrap, info);
@@ -112,7 +114,6 @@ function createMediaCard(item, onSelectItem) {
 export function renderMediaCollections(items, searchQuery, layoutMode, onSelectItem) {
   revokeThumbUrls();
 
-  // Recent Uploads (latest 4)
   const recentGrid = document.getElementById('recent-grid');
   const recentEmpty = document.getElementById('recent-empty');
   recentGrid.textContent = '';
@@ -131,7 +132,6 @@ export function renderMediaCollections(items, searchQuery, layoutMode, onSelectI
     recentGrid.appendChild(frag);
   }
 
-  // Full Gallery
   const galleryGrid = document.getElementById('gallery-grid');
   const galleryEmpty = document.getElementById('gallery-empty');
   const countLabel = document.getElementById('gallery-count-label');
@@ -161,20 +161,28 @@ export function renderMediaCollections(items, searchQuery, layoutMode, onSelectI
   }
 }
 
-export function openDetailModal(item) {
+export function openDetailModal(item, displayBlob) {
   revokeModalUrl();
   const modal = document.getElementById('detail-modal');
   const img = document.getElementById('modal-preview-img');
 
-  activeModalUrl = URL.createObjectURL(item.previewBlob || item.thumbBlob);
+  const blobToShow = displayBlob || item.thumbBlob;
+  activeModalUrl = URL.createObjectURL(blobToShow);
   img.src = activeModalUrl;
   img.alt = item.name;
 
+  const originalSuffix = item.originalStored === false ? ' (v1 legacy)' : ' (Intact)';
+  const derivativeBytes = typeof item.thumbSize === 'number'
+    ? item.thumbSize + (item.previewSize || 0)
+    : (item.cachedSize || 0);
+
   document.getElementById('modal-filename').textContent = item.name;
   document.getElementById('modal-meta-dims').textContent = `${item.width} × ${item.height} px`;
-  document.getElementById('modal-meta-size').textContent = formatBytes(item.originalSize);
-  document.getElementById('modal-meta-cached').textContent = formatBytes(item.cachedSize);
-  document.getElementById('modal-meta-type').textContent = item.type;
+  document.getElementById('modal-meta-size').textContent = `${formatBytes(item.originalSize)}${originalSuffix}`;
+  document.getElementById('modal-meta-cached').textContent = formatBytes(derivativeBytes);
+  document.getElementById('modal-meta-type').textContent = item.isAnimatedGif
+    ? `${item.type} • Animated Original`
+    : `${item.type} • 1080px Preview`;
   document.getElementById('modal-meta-date').textContent = new Date(item.createdAt).toLocaleString();
 
   modal.classList.remove('hidden');
@@ -205,4 +213,14 @@ export function setUploadProgress(visible, text = '', percent = 0) {
   textEl.textContent = text;
   percentEl.textContent = `${Math.round(percent)}%`;
   barEl.style.width = `${Math.round(percent)}%`;
+}
+
+export function showUpdateBanner(message, allowManualReload = true) {
+  const banner = document.getElementById('sw-update-banner');
+  const msgEl = document.getElementById('sw-update-message');
+  const reloadBtn = document.getElementById('btn-apply-update');
+
+  msgEl.textContent = message;
+  reloadBtn.disabled = !allowManualReload;
+  banner.classList.remove('hidden');
 }
