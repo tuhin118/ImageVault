@@ -45,10 +45,7 @@ export function renderStorageStats(stats) {
     : 'Unavailable';
 
   const bar = document.getElementById('stat-storage-bar');
-  bar.style.width = `${stats.percent.toFixed(2)}%`;
-
-  const progressTrack = bar.parentElement;
-  progressTrack.setAttribute('aria-valuenow', String(Math.round(stats.percent)));
+  bar.value = Number(stats.percent.toFixed(2));
 
   const note = document.getElementById('stat-storage-note');
   const breakdown = `Originals: ${formatBytes(stats.originalBytes)} • Previews/Thumbs: ${formatBytes(stats.derivativeBytes)}.`;
@@ -205,14 +202,15 @@ export function setUploadProgress(visible, text = '', percent = 0) {
 
   if (!visible) {
     wrap.classList.add('hidden');
-    barEl.style.width = '0%';
+    barEl.value = 0;
     return;
   }
 
+  const rounded = Math.max(0, Math.min(100, Math.round(percent)));
   wrap.classList.remove('hidden');
   textEl.textContent = text;
-  percentEl.textContent = `${Math.round(percent)}%`;
-  barEl.style.width = `${Math.round(percent)}%`;
+  percentEl.textContent = `${rounded}%`;
+  barEl.value = rounded;
 }
 
 export function showUpdateBanner(message, allowManualReload = true) {
