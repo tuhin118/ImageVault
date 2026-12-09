@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <title>ImageVault — Personal Media Vault</title>
+  <meta name="description" content="ImageVault v1.0 — Lightweight futuristic mobile-first PWA for fast image staging and vault management.">
+  <meta name="theme-color" content="#05070A">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ImageVault">
+
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+
+  <link rel="stylesheet" href="./css/tokens.css">
+  <link rel="stylesheet" href="./css/base.css">
+  <link rel="stylesheet" href="./css/components.css">
+  <link rel="stylesheet" href="./css/animations.css">
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar glass-surface">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M16.5 7.5h.01"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">ImageVault</span>
+          <span class="brand-sub">v1.0 • Phase 1 Local Staging</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="network-badge" class="status-pill status-online" role="status" aria-live="polite">
+          <span class="dot"></span>
+          <span id="network-text">Online</span>
+        </span>
+        <button id="btn-install-pwa" class="btn btn-primary btn-sm hidden" type="button">
+          Install App
+        </button>
+      </div>
+    </header>
+
+    <!-- Automatic SW Update Banner -->
+    <div id="sw-update-banner" class="update-banner glass-surface hidden" role="status" aria-live="polite">
+      <span>New app update detected. Updating automatically...</span>
+      <button id="btn-apply-update" class="btn btn-primary btn-sm" type="button">Reload Now</button>
+    </div>
+
+    <div class="workspace">
+      <!-- Desktop / Tablet Side Navigation -->
+      <aside class="sidebar glass-surface" aria-label="Primary Navigation">
+        <nav class="nav-list">
+          <button class="nav-btn is-active" type="button" data-view="dashboard">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+            </svg>
+            <span>Dashboard</span>
+          </button>
+          <button class="nav-btn" type="button" data-view="gallery">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <circle cx="8.5" cy="8.5" r="1.5"></circle>
+              <path d="M21 15l-5-5L5 21"></path>
+            </svg>
+            <span>Gallery</span>
+          </button>
+          <button class="nav-btn" type="button" data-view="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="phase-note">
+            <strong>Phase 1 Shell</strong>
+            <p>Device-only IndexedDB staging. Cloud backend scheduled for Phase 2.</p>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Content Views -->
+      <main class="main-content">
+        <!-- VIEW 1: DASHBOARD -->
+        <section id="view-dashboard" class="view is-active" aria-labelledby="heading-dashboard">
+          <div class="section-header">
+            <div>
+              <h1 id="heading-dashboard" class="page-title">Vault Dashboard</h1>
+              <p class="page-subtitle">Stage, preview, and inspect images locally before Phase 2 cloud sync.</p>
+            </div>
+          </div>
+
+          <!-- Storage Usage Card (100% Real Browser Metrics) -->
+          <article class="card glass-surface storage-card" aria-labelledby="heading-storage">
+            <div class="card-header">
+              <div>
+                <h2 id="heading-storage" class="card-title">Storage Usage</h2>
+                <p class="card-subtitle">Real browser IndexedDB &amp; device quota metrics</p>
+              </div>
+              <span id="stat-cloud-status" class="badge badge-muted">Cloud: Phase 2 Pending</span>
+            </div>
+
+            <div class="storage-metrics">
+              <div class="metric-item">
+                <span class="metric-label">Local Staging Used</span>
+                <strong id="stat-local-used" class="metric-value">0 B</strong>
+              </div>
+              <div class="metric-item">
+                <span class="metric-label">Staged Images</span>
+                <strong id="stat-local-count" class="metric-value">0</strong>
+              </div>
+              <div class="metric-item">
+                <span class="metric-label">Browser Quota</span>
+                <strong id="stat-browser-quota" class="metric-value">Checking...</strong>
+              </div>
+            </div>
+
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Local storage usage">
+              <div id="stat-storage-bar" class="progress-fill"></div>
+            </div>
+            <p id="stat-storage-note" class="helper-text">Calculating device storage estimate...</p>
+          </article>
+
+          <!-- Image Upload Area -->
+          <article class="card glass-surface upload-card" aria-labelledby="heading-upload">
+            <div class="card-header">
+              <div>
+                <h2 id="heading-upload" class="card-title">Image Upload Area</h2>
+                <p class="card-subtitle">Drag &amp; drop or select photos from your phone (JPEG, PNG, WebP, GIF, AVIF • Max 25 MB)</p>
+              </div>
+              <span class="badge badge-neon">Local Staging</span>
+            </div>
+
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop images to stage locally">
+              <input id="file-input" class="sr-only" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" multiple>
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+              </div>
+              <p class="dropzone-title">Drop images here or tap to browse</p>
+              <p class="dropzone-desc">Images are downscaled safely for RAM-friendly preview &amp; stored locally in IndexedDB.</p>
+              <button id="btn-select-files" class="btn btn-primary" type="button">Select Images</button>
+            </div>
+
+            <div id="upload-progress-wrap" class="upload-progress hidden" aria-live="polite">
+              <div class="progress-header">
+                <span id="upload-progress-text">Processing...</span>
+                <span id="upload-progress-percent">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="upload-progress-bar" class="progress-fill"></div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Recent Uploads -->
+          <article class="card glass-surface" aria-labelledby="heading-recent">
+            <div class="card-header">
+              <div>
+                <h2 id="heading-recent" class="card-title">Recent Uploads</h2>
+                <p class="card-subtitle">Latest locally staged images on this device</p>
+              </div>
+              <button id="btn-view-all-gallery" class="btn btn-ghost btn-sm" type="button">Open Gallery</button>
+            </div>
+
+            <div id="recent-grid" class="media-grid recent-grid"></div>
+            <div id="recent-empty" class="empty-state">
+              <p class="empty-title">No staged images yet</p>
+              <p class="empty-desc">Select an image above to generate a RAM-safe preview and inspect its metadata.</p>
+            </div>
+          </article>
+        </section>
+
+        <!-- VIEW 2: IMAGE GALLERY -->
+        <section id="view-gallery" class="view hidden" aria-labelledby="heading-gallery">
+          <div class="section-header gallery-header">
+            <div>
+              <h1 id="heading-gallery" class="page-title">Image Gallery</h1>
+              <p id="gallery-count-label" class="page-subtitle">0 items stored locally</p>
+            </div>
+
+            <div class="gallery-controls">
+              <label class="search-box" aria-label="Search images by filename">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="gallery-search" type="search" placeholder="Search filename..." autocomplete="off">
+              </label>
+              <button id="btn-toggle-layout" class="btn btn-secondary btn-sm" type="button">List View</button>
+            </div>
+          </div>
+
+          <div id="gallery-grid" class="media-grid"></div>
+
+          <div id="gallery-empty" class="card glass-surface empty-state">
+            <p class="empty-title">Your Phase 1 Gallery is empty</p>
+            <p class="empty-desc">Stage images from the Dashboard to view thumbnails, dimensions, and Copy Link UI.</p>
+            <button id="btn-empty-upload" class="btn btn-primary" type="button">Go to Upload Area</button>
+          </div>
+        </section>
+
+        <!-- VIEW 3: SETTINGS -->
+        <section id="view-settings" class="view hidden" aria-labelledby="heading-settings">
+          <div class="section-header">
+            <div>
+              <h1 id="heading-settings" class="page-title">Settings</h1>
+              <p class="page-subtitle">Customize mobile performance, PWA caching, and local staging storage</p>
+            </div>
+          </div>
+
+          <div class="settings-stack">
+            <article class="card glass-surface">
+              <h2 class="card-title">Performance &amp; Display (6GB RAM Friendly)</h2>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label for="setting-perf-mode" class="setting-label">Low-Power Performance Mode</label>
+                  <p class="setting-desc">Disables heavy blur &amp; complex animations for maximum smoothness on mobile GPUs.</p>
+                </div>
+                <label class="switch">
+                  <input id="setting-perf-mode" type="checkbox">
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label for="setting-thumb-quality" class="setting-label">Local Preview Quality</label>
+                  <p class="setting-desc">Controls WebP/JPEG compression when generating local staging previews.</p>
+                </div>
+                <select id="setting-thumb-quality" class="select-input">
+                  <option value="0.85">High (85%)</option>
+                  <option value="0.75">Balanced (75%)</option>
+                  <option value="0.60">Low RAM (60%)</option>
+                </select>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label for="setting-gallery-view" class="setting-label">Default Gallery Layout</label>
+                  <p class="setting-desc">Choose between compact grid thumbnails or detailed list rows.</p>
+                </div>
+                <select id="setting-gallery-view" class="select-input">
+                  <option value="grid">Grid</option>
+                  <option value="list">List</option>
+                </select>
+              </div>
+            </article>
+
+            <article class="card glass-surface">
+              <h2 class="card-title">PWA &amp; Offline Engine</h2>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-label">Service Worker Status</span>
+                  <p id="sw-status-text" class="setting-desc">Checking Service Worker...</p>
+                </div>
+                <button id="btn-check-update" class="btn btn-secondary btn-sm" type="button">Check Update</button>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-label">Install Application</span>
+                  <p id="install-status-text" class="setting-desc">Install ImageVault on your home screen for standalone offline access.</p>
+                </div>
+                <button id="btn-settings-install" class="btn btn-primary btn-sm" type="button">Install PWA</button>
+              </div>
+            </article>
+
+            <article class="card glass-surface">
+              <h2 class="card-title">Local Data &amp; Architecture Status</h2>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <span class="setting-label">Clear Local Staging Cache</span>
+                  <p class="setting-desc">Deletes all locally staged image previews from browser IndexedDB.</p>
+                </div>
+                <button id="btn-clear-staging" class="btn btn-danger btn-sm" type="button">Clear Cache</button>
+              </div>
+
+              <div class="arch-status-box">
+                <div class="arch-line"><span>Architecture</span><strong>v1.0 • Phase 1</strong></div>
+                <div class="arch-line"><span>Offline App Shell</span><strong class="text-neon">Active</strong></div>
+                <div class="arch-line"><span>Cloud Backend (R2 / D1)</span><strong class="text-muted">Pending Phase 2</strong></div>
+                <div class="arch-line"><span>Frontend Secrets</span><strong class="text-neon">None Stored</strong></div>
+              </div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="bottom-nav glass-surface" aria-label="Mobile Navigation">
+      <button class="nav-btn is-active" type="button" data-view="dashboard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+        <span>Dashboard</span>
+      </button>
+      <button class="nav-btn" type="button" data-view="gallery">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+          <circle cx="8.5" cy="8.5" r="1.5"></circle>
+          <path d="M21 15l-5-5L5 21"></path>
+        </svg>
+        <span>Gallery</span>
+      </button>
+      <button class="nav-btn" type="button" data-view="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>Settings</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Image Detail & Copy Link Modal -->
+  <div id="detail-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-filename">
+    <div id="modal-backdrop" class="modal-backdrop"></div>
+    <div class="modal-dialog glass-surface">
+      <div class="modal-header">
+        <h2 id="modal-filename" class="modal-title">Image Details</h2>
+        <button id="btn-close-modal" class="btn btn-icon" type="button" aria-label="Close modal">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-preview-wrap">
+          <img id="modal-preview-img" src="" alt="Staged preview">
+        </div>
+
+        <div class="meta-grid">
+          <div class="meta-cell"><span>Dimensions</span><strong id="modal-meta-dims">—</strong></div>
+          <div class="meta-cell"><span>Original Size</span><strong id="modal-meta-size">—</strong></div>
+          <div class="meta-cell"><span>Cached Preview</span><strong id="modal-meta-cached">—</strong></div>
+          <div class="meta-cell"><span>Format</span><strong id="modal-meta-type">—</strong></div>
+          <div class="meta-cell meta-wide"><span>Staged At</span><strong id="modal-meta-date">—</strong></div>
+        </div>
+
+        <!-- Copy Link UI -->
+        <div class="copy-link-box">
+          <div class="copy-link-header">
+            <span class="copy-link-title">Copy Link UI</span>
+            <span class="badge badge-muted">Local Only • Phase 2 Cloud Sync Pending</span>
+          </div>
+          <div class="copy-input-group">
+            <input id="modal-cloud-url-input" class="text-input" type="text" readonly value="Cloud CDN URL unavailable until Phase 2 backend">
+            <button id="btn-copy-cloud-link" class="btn btn-secondary btn-sm" type="button" disabled title="Cloud CDN links activate in Phase 2">
+              Copy URL
+            </button>
+          </div>
+          <p class="helper-text">No fake CDN links are generated. You can copy verified local file metadata below.</p>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-copy-meta" class="btn btn-secondary" type="button">Copy Metadata</button>
+        <button id="btn-delete-item" class="btn btn-danger" type="button">Remove Staged</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Region -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
