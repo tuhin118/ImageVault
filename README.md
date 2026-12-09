@@ -14,13 +14,14 @@
   - `image_previews`: `1080px` downscaled previews for static images.
   - `image_originals`: Untouched original `File/Blob` preservation (never replaced by preview).
 - **Animated GIF Support:** Generates a static `320px` thumbnail for fast gallery scrolling while playing the untouched original animated GIF inside the Detail Modal.
-- **Memory & Pixel-Bomb Protection:**
-  - Pre-decode binary header inspection (PNG, GIF, JPEG, WebP) + post-decode dimension guards.
-  - Limits: `25 MB` max file size, `8192 px` max width/height, `50.5 MP` max total pixels.
-  - Sequential processing, immediate `bitmap.close()`, and explicit canvas buffer release (`width = 0; height = 0`).
+- **Pre-Decode Image & AVIF Security:**
+  - Enforces binary header dimension parsing **before** pixel decoding across **all** supported formats: `PNG (IHDR)`, `GIF (87a/89a)`, `WebP (VP8X/VP8/VP8L)`, `JPEG (SOF)`, and `AVIF (ISOBMFF ftyp -> meta -> iprp -> ipco -> ispe)`.
+  - Files with missing, corrupted, or unverifiable headers are safely rejected before decoding.
+  - Limits: `25 MB` max file size, `8192 px` max width/height, `50.5 MP` max total pixels, plus `2 MB` max AVIF `meta` box cap.
+- **Strict CSP Compatibility (`style-src 'self'`):**
+  - Uses native semantic HTML5 `<progress>` elements styled in external CSS—zero inline `<style>` tags, zero `style=""` attributes, and zero `element.style.*` mutations in JavaScript.
 - **Real Storage Usage Metrics:** Uses actual IndexedDB byte totals (Originals + Previews + Thumbnails) paired with `navigator.storage.estimate()`.
-- **Mobile-First Performance Mode:** Optional Low-Power toggle disables `backdrop-filter` blur and animations on budget GPUs.
-- **Offline-Ready PWA:** App Shell caching, installability, and automatic update detection that safely defers reloads while image processing is active.
+- **Offline-Ready PWA:** App Shell caching (`imagevault-*` scoped cleanup), installability, and automatic update detection that defers reloads until active image processing finishes.
 
 ---
 
