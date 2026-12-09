@@ -7,7 +7,25 @@ export function formatBytes(bytes) {
 }
 
 export async function calculateRealStorageStats(items) {
-  const localUsedBytes = items.reduce((sum, item) => sum + (item.cachedSize || 0), 0);
+  let originalBytes = 0;
+  let derivativeBytes = 0;
+
+  for (const item of items) {
+    if (item.originalStored !== false) {
+      originalBytes += item.originalSize || 0;
+    }
+    derivativeBytes += (item.thumbSize ?? 0) + (item.previewSize ?? item.cachedSize ?? 0);
+  }
+
+  // Avoid double-counting legacy v1 items where thumbSize wasn't tracked separately
+  const normalizedDerivativeBytes = items.reduce((sum, item) => {
+    if (typeof item.thumbSize === 'number') {
+      return sum + item.thumbSize + (item.previewSize || 0);
+    }
+    return sum + (item.cachedSize || 0);
+  }, 0);
+
+  const localUsedBytes = originalBytes + normalizedDerivativeBytes;
   const count = items.length;
 
   let quotaBytes = null;
@@ -32,6 +50,8 @@ export async function calculateRealStorageStats(items) {
     : 0;
 
   return {
+    originalBytes,
+    derivativeBytes: normalizedDerivativeBytes,
     localUsedBytes,
     count,
     quotaBytes,
