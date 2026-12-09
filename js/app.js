@@ -35,14 +35,19 @@ const state = {
   updateTimerId: null
 };
 
-// Defense-in-depth for hosts without X-Frame-Options / frame-ancestors HTTP headers (e.g. GitHub Pages)
+// Defense-in-depth client-side frame protection (supplements hosts without HTTP frame headers)
 function enforceTopLevelWindow() {
   if (window.self === window.top) return true;
   try {
     window.top.location.replace(window.self.location.href);
     return false;
   } catch {
-    document.body.textContent = 'ImageVault cannot run inside an embedded frame for security reasons.';
+    const shell = document.querySelector('.app-shell');
+    if (shell) shell.remove();
+    const notice = document.createElement('main');
+    notice.className = 'frame-blocked-notice';
+    notice.textContent = 'Security Notice: ImageVault cannot run inside an embedded frame.';
+    document.body.appendChild(notice);
     return false;
   }
 }
@@ -87,7 +92,6 @@ async function handleSelectItem(item) {
   try {
     let displayBlob = null;
     if (item.isAnimatedGif) {
-      // Preserve GIF animation by loading untouched original Blob
       displayBlob = await getOriginalBlob(item.id);
     } else {
       displayBlob = await getPreviewBlob(item.id);
@@ -96,7 +100,6 @@ async function handleSelectItem(item) {
       }
     }
 
-    // Guard against modal closed/changed while awaiting IndexedDB
     if (!state.selectedItem || state.selectedItem.id !== item.id) return;
     openDetailModal(item, displayBlob || item.thumbBlob);
   } catch (err) {
@@ -138,7 +141,6 @@ async function handleFiles(fileList) {
   let errorCount = 0;
 
   try {
-    // Sequential processing keeps peak RAM predictable on 6GB RAM phones
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       const progress = ((i + 0.5) / files.length) * 100;
@@ -393,7 +395,6 @@ function setupServiceWorker() {
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (refreshing) return;
     if (state.activeJobs > 0) {
-      // Defer reload safely if another tab activated a new worker while local work is running
       state.pendingReload = true;
       showUpdateBanner('Update activated. Reloading safely as soon as processing completes...', false);
       return;
@@ -444,13 +445,12 @@ function setupServiceWorker() {
 
   window.addEventListener('load', async () => {
     try {
-      // updateViaCache: 'none' ensures sw.js bypasses HTTP cache on GitHub Pages (which ignores _headers)
       const registration = await navigator.serviceWorker.register('./sw.js', {
         scope: './',
         updateViaCache: 'none'
       });
       state.swRegistration = registration;
-      swStatusText.textContent = 'Active • Offline App Shell Ready (v1.0.1)';
+      swStatusText.textContent = 'Active • Offline App Shell Ready (v1.0.2)';
 
       if (registration.waiting) {
         activateWaitingWorker(registration.waiting);
