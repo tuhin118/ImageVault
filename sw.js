@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'imagevault-';
-const CACHE_NAME = 'imagevault-shell-v1.0.1';
+const CACHE_NAME = 'imagevault-shell-v1.0.2';
 
 const CORE_SHELL_ASSETS = [
   './',
