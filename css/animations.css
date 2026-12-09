@@ -1,0 +1,91 @@
+/* Smooth GPU-composited transitions (transform & opacity only) */
+.btn,
+.nav-btn,
+.media-card,
+.dropzone,
+.slider::before,
+.progress-fill {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease,
+    border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+.btn:active:not(:disabled),
+.media-card:active {
+  transform: scale(0.98);
+}
+
+@media (hover: hover) {
+  .media-card:hover {
+    border-color: rgba(0, 255, 136, 0.38);
+    transform: translateY(-2px);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    opacity: 0.92;
+  }
+}
+
+.view {
+  animation: viewEnter 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.modal-dialog {
+  animation: modalEnter 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toast {
+  animation: toastEnter 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes toastEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Disable animations in Performance Mode or OS Reduced Motion */
+body.perf-mode *,
+body.perf-mode *::before,
+body.perf-mode *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
