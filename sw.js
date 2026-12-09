@@ -1,4 +1,5 @@
-const CACHE_NAME = 'imagevault-shell-v1.0.0';
+const CACHE_PREFIX = 'imagevault-';
+const CACHE_NAME = 'imagevault-shell-v1.0.1';
 
 const CORE_SHELL_ASSETS = [
   './',
@@ -44,7 +45,7 @@ self.addEventListener('activate', (event) => {
     const keys = await caches.keys();
     await Promise.all(
       keys
-        .filter((key) => key !== CACHE_NAME)
+        .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
         .map((oldKey) => caches.delete(oldKey))
     );
     await self.clients.claim();
