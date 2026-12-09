@@ -1,6 +1,8 @@
 import {
   saveStagedImage,
   getAllStagedImages,
+  getPreviewBlob,
+  getOriginalBlob,
   deleteStagedImage,
   clearAllStagedImages
 } from './db.js';
@@ -14,7 +16,8 @@ import {
   renderMediaCollections,
   openDetailModal,
   closeDetailModal,
-  setUploadProgress
+  setUploadProgress,
+  showUpdateBanner
 } from './ui.js';
 
 const state = {
@@ -25,8 +28,24 @@ const state = {
   settings: loadSettings(),
   deferredInstallPrompt: null,
   swRegistration: null,
-  waitingWorker: null
+  waitingWorker: null,
+  activeJobs: 0,
+  pendingAutoUpdate: false,
+  pendingReload: false,
+  updateTimerId: null
 };
+
+// Defense-in-depth for hosts without X-Frame-Options / frame-ancestors HTTP headers (e.g. GitHub Pages)
+function enforceTopLevelWindow() {
+  if (window.self === window.top) return true;
+  try {
+    window.top.location.replace(window.self.location.href);
+    return false;
+  } catch {
+    document.body.textContent = 'ImageVault cannot run inside an embedded frame for security reasons.';
+    return false;
+  }
+}
 
 function switchView(viewName) {
   state.currentView = viewName;
@@ -63,43 +82,93 @@ async function refreshVaultData() {
   }
 }
 
-function handleSelectItem(item) {
+async function handleSelectItem(item) {
   state.selectedItem = item;
-  openDetailModal(item);
+  try {
+    let displayBlob = null;
+    if (item.isAnimatedGif) {
+      // Preserve GIF animation by loading untouched original Blob
+      displayBlob = await getOriginalBlob(item.id);
+    } else {
+      displayBlob = await getPreviewBlob(item.id);
+      if (!displayBlob) {
+        displayBlob = await getOriginalBlob(item.id);
+      }
+    }
+
+    // Guard against modal closed/changed while awaiting IndexedDB
+    if (!state.selectedItem || state.selectedItem.id !== item.id) return;
+    openDetailModal(item, displayBlob || item.thumbBlob);
+  } catch (err) {
+    showToast(err.message || 'Unable to load image preview.', true);
+  }
+}
+
+function flushDeferredUpdateIfIdle() {
+  if (state.activeJobs > 0) return;
+
+  if (state.pendingReload) {
+    state.pendingReload = false;
+    window.location.reload();
+    return;
+  }
+
+  if (state.pendingAutoUpdate && state.waitingWorker) {
+    state.pendingAutoUpdate = false;
+    showUpdateBanner('Processing finished. Applying app update now...', false);
+    state.waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+  }
 }
 
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
 
-  let stagedCount = 0;
-  let errorCount = 0;
-
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    const progress = ((i + 0.5) / files.length) * 100;
-    setUploadProgress(true, `Staging ${i + 1}/${files.length}: ${file.name}`, progress);
-
-    try {
-      const record = await processImageForStaging(file, state.settings.thumbQuality);
-      await saveStagedImage(record);
-      stagedCount++;
-    } catch (err) {
-      errorCount++;
-      showToast(err.message || `Failed to stage "${file.name}".`, true);
+  state.activeJobs++;
+  if (state.updateTimerId) {
+    window.clearTimeout(state.updateTimerId);
+    state.updateTimerId = null;
+    if (state.waitingWorker) {
+      state.pendingAutoUpdate = true;
+      showUpdateBanner('Update paused safely until image processing completes...', false);
     }
   }
 
-  setUploadProgress(true, 'Finalizing local vault...', 100);
-  await refreshVaultData();
-  setUploadProgress(false);
+  let stagedCount = 0;
+  let errorCount = 0;
 
-  if (stagedCount > 0) {
-    showToast(
-      `Staged ${stagedCount} ${stagedCount === 1 ? 'image' : 'images'} locally (Cloud sync in Phase 2).`
-    );
-  } else if (errorCount > 0) {
-    showToast('No images were staged.', true);
+  try {
+    // Sequential processing keeps peak RAM predictable on 6GB RAM phones
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const progress = ((i + 0.5) / files.length) * 100;
+      setUploadProgress(true, `Staging ${i + 1}/${files.length}: ${file.name}`, progress);
+
+      try {
+        const bundle = await processImageForStaging(file, state.settings.thumbQuality);
+        await saveStagedImage(bundle);
+        stagedCount++;
+      } catch (err) {
+        errorCount++;
+        showToast(err.message || `Failed to stage "${file.name}".`, true);
+      }
+    }
+
+    setUploadProgress(true, 'Finalizing local vault...', 100);
+    await refreshVaultData();
+    setUploadProgress(false);
+
+    if (stagedCount > 0) {
+      showToast(
+        `Staged ${stagedCount} ${stagedCount === 1 ? 'image' : 'images'} (Original preserved; Cloud sync in Phase 2).`
+      );
+    } else if (errorCount > 0) {
+      showToast('No images were staged.', true);
+    }
+  } finally {
+    state.activeJobs = Math.max(0, state.activeJobs - 1);
+    setUploadProgress(false);
+    flushDeferredUpdateIfIdle();
   }
 }
 
@@ -170,6 +239,7 @@ function bindModalEvents() {
       `Dimensions: ${item.width}x${item.height}`,
       `Original Size: ${formatBytes(item.originalSize)}`,
       `Format: ${item.type}`,
+      `Original Preserved: ${item.originalStored === false ? 'No (v1 legacy)' : 'Yes (IndexedDB)'}`,
       `Status: Local Staging Only (Cloud Sync Phase 2 Pending)`
     ].join('\n');
 
@@ -189,7 +259,7 @@ function bindModalEvents() {
       state.selectedItem = null;
       closeDetailModal();
       await refreshVaultData();
-      showToast('Removed from local staging.');
+      showToast('Removed original and previews from local staging.');
     } catch (err) {
       showToast(err.message || 'Delete failed.', true);
     }
@@ -231,6 +301,10 @@ function bindSettingsEvents() {
   });
 
   document.getElementById('btn-clear-staging').addEventListener('click', async () => {
+    if (state.activeJobs > 0) {
+      showToast('Wait for active image processing to finish before clearing cache.', true);
+      return;
+    }
     if (state.items.length === 0) {
       showToast('Local staging cache is already empty.');
       return;
@@ -238,7 +312,7 @@ function bindSettingsEvents() {
     try {
       await clearAllStagedImages();
       await refreshVaultData();
-      showToast('Cleared all locally staged previews.');
+      showToast('Cleared all locally staged originals and previews.');
     } catch (err) {
       showToast(err.message || 'Failed to clear cache.', true);
     }
@@ -308,7 +382,6 @@ function setupInstallPrompt() {
 
 function setupServiceWorker() {
   const swStatusText = document.getElementById('sw-status-text');
-  const updateBanner = document.getElementById('sw-update-banner');
   const applyUpdateBtn = document.getElementById('btn-apply-update');
 
   if (!('serviceWorker' in navigator)) {
@@ -319,6 +392,12 @@ function setupServiceWorker() {
   let refreshing = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (refreshing) return;
+    if (state.activeJobs > 0) {
+      // Defer reload safely if another tab activated a new worker while local work is running
+      state.pendingReload = true;
+      showUpdateBanner('Update activated. Reloading safely as soon as processing completes...', false);
+      return;
+    }
     refreshing = true;
     window.location.reload();
   });
@@ -326,14 +405,38 @@ function setupServiceWorker() {
   function activateWaitingWorker(worker) {
     if (!worker) return;
     state.waitingWorker = worker;
-    updateBanner.classList.remove('hidden');
-    // Automatic Update Support: seamlessly activate waiting worker after brief visual notice
-    window.setTimeout(() => {
+
+    if (state.activeJobs > 0) {
+      state.pendingAutoUpdate = true;
+      showUpdateBanner('App update ready — waiting for current image processing to finish...', false);
+      return;
+    }
+
+    showUpdateBanner('New app update detected. Updating automatically...', true);
+    if (state.updateTimerId) {
+      window.clearTimeout(state.updateTimerId);
+    }
+
+    state.updateTimerId = window.setTimeout(() => {
+      state.updateTimerId = null;
+      if (state.activeJobs > 0) {
+        state.pendingAutoUpdate = true;
+        showUpdateBanner('App update ready — waiting for current image processing to finish...', false);
+        return;
+      }
       worker.postMessage({ type: 'SKIP_WAITING' });
-    }, 1200);
+    }, 1500);
   }
 
   applyUpdateBtn.addEventListener('click', () => {
+    if (state.activeJobs > 0) {
+      showToast('Cannot reload while image processing is active. Update will apply automatically after completion.');
+      return;
+    }
+    if (state.updateTimerId) {
+      window.clearTimeout(state.updateTimerId);
+      state.updateTimerId = null;
+    }
     if (state.waitingWorker) {
       state.waitingWorker.postMessage({ type: 'SKIP_WAITING' });
     }
@@ -341,9 +444,13 @@ function setupServiceWorker() {
 
   window.addEventListener('load', async () => {
     try {
-      const registration = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      // updateViaCache: 'none' ensures sw.js bypasses HTTP cache on GitHub Pages (which ignores _headers)
+      const registration = await navigator.serviceWorker.register('./sw.js', {
+        scope: './',
+        updateViaCache: 'none'
+      });
       state.swRegistration = registration;
-      swStatusText.textContent = 'Active • Offline App Shell Ready (v1.0.0)';
+      swStatusText.textContent = 'Active • Offline App Shell Ready (v1.0.1)';
 
       if (registration.waiting) {
         activateWaitingWorker(registration.waiting);
@@ -359,7 +466,6 @@ function setupServiceWorker() {
         });
       });
 
-      // Automatic background update check when returning to app
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible' && navigator.onLine) {
           registration.update().catch(() => {});
@@ -408,6 +514,8 @@ function bindNavigationAndGallery() {
 }
 
 async function init() {
+  if (!enforceTopLevelWindow()) return;
+
   updateNetworkBadge();
   window.addEventListener('online', updateNetworkBadge);
   window.addEventListener('offline', updateNetworkBadge);
