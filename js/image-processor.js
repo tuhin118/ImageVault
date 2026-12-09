@@ -11,6 +11,7 @@ const MAX_PIXEL_DIMENSION = 8192; // Max width or height (px)
 const MAX_TOTAL_PIXELS = 50_500_000; // ~50.5 MP cap to prevent mobile OOM crashes
 const HEADER_CHUNK_BYTES = 262_144; // 256 KB slice
 const MAX_AVIF_META_BYTES = 2 * 1024 * 1024; // 2 MB cap for AVIF meta box
+const MAX_IPCO_PROPERTIES = 256; // Maximum AVIF ipco properties allowed
 
 function generateId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -310,7 +311,7 @@ async function readAvifDimensions(file) {
     throw new Error(`"${file.name}" is missing required AVIF meta box.`);
   }
 
-  // 3. Parse meta -> iprp -> ipco -> ispe
+  // 3. Parse meta -> iprp -> ipco -> ispe (strict fail-closed property traversal)
   const metaBuf = await file.slice(metaBoxRange.start, metaBoxRange.end).arrayBuffer();
   const metaView = new DataView(metaBuf);
   const metaChildrenStart = metaBoxRange.headerSize + 4; // FullBox version + flags
@@ -334,7 +335,13 @@ async function readAvifDimensions(file) {
   let maxDims = null;
   let maxPixels = 0;
 
-  while (cursor + 8 <= ipcoBox.end && propCount < 256) {
+  while (cursor < ipcoBox.end) {
+    if (propCount >= MAX_IPCO_PROPERTIES) {
+      throw new Error(
+        `AVIF property count in "${file.name}" exceeds maximum safe limit (${MAX_IPCO_PROPERTIES}).`
+      );
+    }
+
     const propBox = parseIsoBoxHeader(metaView, cursor, ipcoBox.end);
     if (!propBox) {
       throw new Error(`Corrupted AVIF property box in "${file.name}".`);
@@ -360,6 +367,10 @@ async function readAvifDimensions(file) {
 
     cursor = propBox.end;
     propCount++;
+  }
+
+  if (cursor !== ipcoBox.end) {
+    throw new Error(`Incomplete AVIF ipco property parsing in "${file.name}".`);
   }
 
   if (ispeCount === 0 || !maxDims) {
