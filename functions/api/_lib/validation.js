@@ -19,6 +19,11 @@ export function assertAllowedMethods(request, allowedMethods) {
 }
 
 export function validateNoBodyOnSafeMethod(request) {
+  // Reject any attached body stream without reading or consuming it
+  if (request.body !== null && request.body !== undefined) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'Request body is not allowed for this HTTP method.');
+  }
+
   const contentLengthRaw = request.headers.get('Content-Length');
   if (contentLengthRaw !== null) {
     const trimmed = contentLengthRaw.trim();
