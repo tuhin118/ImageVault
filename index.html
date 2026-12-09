@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
   <title>ImageVault — Personal Media Vault</title>
   <meta name="description" content="ImageVault v1.0 — Lightweight futuristic mobile-first PWA for fast image staging and vault management.">
   <meta name="theme-color" content="#05070A">
@@ -54,7 +55,7 @@
 
     <!-- Automatic SW Update Banner -->
     <div id="sw-update-banner" class="update-banner glass-surface hidden" role="status" aria-live="polite">
-      <span>New app update detected. Updating automatically...</span>
+      <span id="sw-update-message">New app update detected. Updating automatically...</span>
       <button id="btn-apply-update" class="btn btn-primary btn-sm" type="button">Reload Now</button>
     </div>
 
@@ -91,7 +92,7 @@
         <div class="sidebar-footer">
           <div class="phase-note">
             <strong>Phase 1 Shell</strong>
-            <p>Device-only IndexedDB staging. Cloud backend scheduled for Phase 2.</p>
+            <p>Original, preview, and thumbnail blobs stored separately in IndexedDB. Cloud backend scheduled for Phase 2.</p>
           </div>
         </div>
       </aside>
@@ -103,7 +104,7 @@
           <div class="section-header">
             <div>
               <h1 id="heading-dashboard" class="page-title">Vault Dashboard</h1>
-              <p class="page-subtitle">Stage, preview, and inspect images locally before Phase 2 cloud sync.</p>
+              <p class="page-subtitle">Stage, preview, and inspect images locally with untouched original preservation.</p>
             </div>
           </div>
 
@@ -112,7 +113,7 @@
             <div class="card-header">
               <div>
                 <h2 id="heading-storage" class="card-title">Storage Usage</h2>
-                <p class="card-subtitle">Real browser IndexedDB &amp; device quota metrics</p>
+                <p class="card-subtitle">Real IndexedDB (Original + Preview + Thumb) &amp; device quota metrics</p>
               </div>
               <span id="stat-cloud-status" class="badge badge-muted">Cloud: Phase 2 Pending</span>
             </div>
@@ -143,7 +144,7 @@
             <div class="card-header">
               <div>
                 <h2 id="heading-upload" class="card-title">Image Upload Area</h2>
-                <p class="card-subtitle">Drag &amp; drop or select photos from your phone (JPEG, PNG, WebP, GIF, AVIF • Max 25 MB)</p>
+                <p class="card-subtitle">JPEG, PNG, WebP, GIF (Animated), AVIF • Max 25 MB • Max 8192px / 50.5 MP</p>
               </div>
               <span class="badge badge-neon">Local Staging</span>
             </div>
@@ -158,7 +159,7 @@
                 </svg>
               </div>
               <p class="dropzone-title">Drop images here or tap to browse</p>
-              <p class="dropzone-desc">Images are downscaled safely for RAM-friendly preview &amp; stored locally in IndexedDB.</p>
+              <p class="dropzone-desc">Original files are preserved intact in IndexedDB alongside RAM-safe thumbnails &amp; previews.</p>
               <button id="btn-select-files" class="btn btn-primary" type="button">Select Images</button>
             </div>
 
@@ -186,7 +187,7 @@
             <div id="recent-grid" class="media-grid recent-grid"></div>
             <div id="recent-empty" class="empty-state">
               <p class="empty-title">No staged images yet</p>
-              <p class="empty-desc">Select an image above to generate a RAM-safe preview and inspect its metadata.</p>
+              <p class="empty-desc">Select an image above to preserve its original file and inspect its metadata.</p>
             </div>
           </article>
         </section>
@@ -247,7 +248,7 @@
               <div class="setting-row">
                 <div class="setting-info">
                   <label for="setting-thumb-quality" class="setting-label">Local Preview Quality</label>
-                  <p class="setting-desc">Controls WebP/JPEG compression when generating local staging previews.</p>
+                  <p class="setting-desc">Controls WebP/JPEG compression for thumbnails &amp; previews (originals stay untouched).</p>
                 </div>
                 <select id="setting-thumb-quality" class="select-input">
                   <option value="0.85">High (85%)</option>
@@ -294,7 +295,7 @@
               <div class="setting-row">
                 <div class="setting-info">
                   <span class="setting-label">Clear Local Staging Cache</span>
-                  <p class="setting-desc">Deletes all locally staged image previews from browser IndexedDB.</p>
+                  <p class="setting-desc">Deletes all locally staged originals, previews, and thumbnails from IndexedDB.</p>
                 </div>
                 <button id="btn-clear-staging" class="btn btn-danger btn-sm" type="button">Clear Cache</button>
               </div>
@@ -302,6 +303,7 @@
               <div class="arch-status-box">
                 <div class="arch-line"><span>Architecture</span><strong>v1.0 • Phase 1</strong></div>
                 <div class="arch-line"><span>Offline App Shell</span><strong class="text-neon">Active</strong></div>
+                <div class="arch-line"><span>Original Preservation</span><strong class="text-neon">IndexedDB Store</strong></div>
                 <div class="arch-line"><span>Cloud Backend (R2 / D1)</span><strong class="text-muted">Pending Phase 2</strong></div>
                 <div class="arch-line"><span>Frontend Secrets</span><strong class="text-neon">None Stored</strong></div>
               </div>
@@ -361,9 +363,9 @@
 
         <div class="meta-grid">
           <div class="meta-cell"><span>Dimensions</span><strong id="modal-meta-dims">—</strong></div>
-          <div class="meta-cell"><span>Original Size</span><strong id="modal-meta-size">—</strong></div>
-          <div class="meta-cell"><span>Cached Preview</span><strong id="modal-meta-cached">—</strong></div>
-          <div class="meta-cell"><span>Format</span><strong id="modal-meta-type">—</strong></div>
+          <div class="meta-cell"><span>Original (Preserved)</span><strong id="modal-meta-size">—</strong></div>
+          <div class="meta-cell"><span>Thumb + Preview</span><strong id="modal-meta-cached">—</strong></div>
+          <div class="meta-cell"><span>Format / Preview</span><strong id="modal-meta-type">—</strong></div>
           <div class="meta-cell meta-wide"><span>Staged At</span><strong id="modal-meta-date">—</strong></div>
         </div>
 
