@@ -1,0 +1,38 @@
+:root {
+  /* Core Palette (Strict Design Requirements) */
+  --bg-base: #05070A;
+  --color-primary: #00FF88;
+  --color-primary-dim: #00CC6A;
+  --color-secondary: #063D2A;
+
+  /* Derived Glass & Text Surfaces */
+  --surface-glass: rgba(10, 17, 22, 0.72);
+  --surface-glass-solid: rgba(10, 17, 22, 0.96);
+  --surface-elevated: rgba(15, 25, 31, 0.84);
+  --border-glass: rgba(0, 255, 136, 0.16);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+
+  --text-primary: #ECF7F2;
+  --text-secondary: #98B0A4;
+  --text-muted: #647A70;
+  --color-danger: #FF4D6D;
+  --color-danger-bg: rgba(255, 77, 109, 0.14);
+
+  /* Typography */
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Spacing & Radii */
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-full: 999px;
+
+  /* Glass Blur */
+  --blur-glass: 14px;
+
+  /* Layout Dimensions */
+  --topbar-height: 62px;
+  --bottom-nav-height: 68px;
+  --sidebar-width: 240px;
+}
