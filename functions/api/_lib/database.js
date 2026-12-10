@@ -15,6 +15,11 @@ const MAX_R2_KEY_LENGTH = 512;
 const MAX_FILENAME_LENGTH = 255;
 const MAX_PAGE_LIMIT = 100;
 
+export const MAX_IMAGES_PER_ALBUM = 20;
+export const MAX_ALBUM_TOTAL_BYTES = 100 * 1024 * 1024; // 100 MiB per anonymous album
+export const PUBLISH_EXPIRATION_SECONDS = 10_800; // 3 Hours
+export const DRAFT_UPLOAD_TTL_SECONDS = 3_600; // 1 Hour draft upload capability window
+
 function assertNonEmptyString(value, fieldName, maxLength = 256) {
   if (typeof value !== 'string') {
     throw new ApiError(400, 'INVALID_INPUT', `${fieldName} must be a non-empty string.`);
@@ -83,12 +88,15 @@ function mapAlbumRow(row) {
   if (!row) return null;
   return {
     id: row.id,
-    ownerId: row.owner_id,
+    ownerId: row.owner_id ?? null,
+    uploadTokenHash: row.upload_token_hash ?? null,
+    uploadTokenExpiresAt: row.upload_token_expires_at ?? null,
     shareTokenHash: row.share_token_hash ?? null,
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     publishedAt: row.published_at ?? null,
+    expiresAt: row.expires_at ?? null,
     revokedAt: row.revoked_at ?? null
   };
 }
@@ -145,6 +153,8 @@ export function assertD1Binding(env) {
   }
   return db;
 }
+
+// --- Step 3.1 Owner-scoped helpers preserved for backward test compatibility ---
 
 export async function createAlbum(env, {
   id,
@@ -482,4 +492,217 @@ export async function deleteAlbumImageById(env, { imageId, albumId } = {}) {
     db.prepare(sql).bind(cleanImageId, cleanAlbumId).run()
   );
   return { deleted: (res?.meta?.changes || 0) > 0 };
+}
+
+// --- Step 3.4 Anonymous Capability, 3h Expiration & Public Share Helpers ---
+
+export async function createAnonymousAlbum(env, {
+  id,
+  uploadTokenHash,
+  nowMs = Date.now()
+} = {}) {
+  const db = assertD1Binding(env);
+  const albumId = assertNonEmptyString(id, 'id', MAX_ID_LENGTH);
+  const cleanUploadHash = assertNonEmptyString(uploadTokenHash, 'uploadTokenHash', MAX_HASH_LENGTH);
+
+  const createdAt = new Date(nowMs).toISOString();
+  const uploadTokenExpiresAt = new Date(nowMs + DRAFT_UPLOAD_TTL_SECONDS * 1000).toISOString();
+
+  const sql = `
+    INSERT INTO albums (
+      id, owner_id, upload_token_hash, upload_token_expires_at,
+      share_token_hash, status, created_at, updated_at, published_at, expires_at, revoked_at
+    ) VALUES (?, NULL, ?, ?, NULL, 'draft', ?, ?, NULL, NULL, NULL)
+    RETURNING
+      id, owner_id, upload_token_hash, upload_token_expires_at,
+      share_token_hash, status, created_at, updated_at, published_at, expires_at, revoked_at
+  `;
+
+  const row = await executeD1('createAnonymousAlbum', () =>
+    db.prepare(sql).bind(albumId, cleanUploadHash, uploadTokenExpiresAt, createdAt, createdAt).first()
+  );
+
+  return mapAlbumRow(row);
+}
+
+export async function getAlbumForCapabilityCheck(env, albumId) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+
+  const sql = `
+    SELECT
+      id, owner_id, upload_token_hash, upload_token_expires_at,
+      share_token_hash, status, created_at, updated_at, published_at, expires_at, revoked_at
+    FROM albums
+    WHERE id = ?
+    LIMIT 1
+  `;
+
+  const row = await executeD1('getAlbumForCapabilityCheck', () => db.prepare(sql).bind(cleanId).first());
+  return mapAlbumRow(row);
+}
+
+export async function getAlbumUploadStats(env, albumId) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+
+  const sql = `
+    SELECT COUNT(*) AS image_count, COALESCE(SUM(size_bytes), 0) AS total_bytes
+    FROM album_images
+    WHERE album_id = ?
+  `;
+
+  const row = await executeD1('getAlbumUploadStats', () => db.prepare(sql).bind(cleanId).first());
+  return {
+    imageCount: Number(row?.image_count || 0),
+    totalBytes: Number(row?.total_bytes || 0)
+  };
+}
+
+export async function addDraftAlbumImageWithToken(env, {
+  id,
+  albumId,
+  uploadTokenHash,
+  r2Key,
+  originalFilename,
+  contentType,
+  sizeBytes,
+  now
+} = {}) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(id, 'id', MAX_ID_LENGTH);
+  const cleanAlbumId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+  const cleanUploadHash = assertNonEmptyString(uploadTokenHash, 'uploadTokenHash', MAX_HASH_LENGTH);
+  const cleanR2Key = assertNonEmptyString(r2Key, 'r2Key', MAX_R2_KEY_LENGTH);
+  const cleanFilename = assertNonEmptyString(originalFilename, 'originalFilename', MAX_FILENAME_LENGTH);
+  const cleanContentType = assertValidContentType(contentType);
+  const cleanSizeBytes = assertValidSizeBytes(sizeBytes);
+  const timestamp = assertValidTimestamp(now, 'now');
+
+  const sql = `
+    INSERT INTO album_images (
+      id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
+    )
+    SELECT
+      ?, ?, COALESCE((SELECT MAX(position) + 1 FROM album_images WHERE album_id = ?), 0), ?, ?, ?, ?, ?
+    FROM albums
+    WHERE id = ?
+      AND upload_token_hash = ?
+      AND status = 'draft'
+      AND (upload_token_expires_at IS NULL OR upload_token_expires_at > ?)
+      AND (SELECT COUNT(*) FROM album_images WHERE album_id = ?) < ?
+      AND (COALESCE((SELECT SUM(size_bytes) FROM album_images WHERE album_id = ?), 0) + ?) <= ?
+    RETURNING id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
+  `;
+
+  const row = await executeD1('addDraftAlbumImageWithToken', () =>
+    db
+      .prepare(sql)
+      .bind(
+        cleanId,
+        cleanAlbumId,
+        cleanAlbumId,
+        cleanR2Key,
+        cleanFilename,
+        cleanContentType,
+        cleanSizeBytes,
+        timestamp,
+        cleanAlbumId,
+        cleanUploadHash,
+        timestamp,
+        cleanAlbumId,
+        MAX_IMAGES_PER_ALBUM,
+        cleanAlbumId,
+        cleanSizeBytes,
+        MAX_ALBUM_TOTAL_BYTES
+      )
+      .first()
+  );
+
+  return mapAlbumImageRow(row);
+}
+
+export async function publishAnonymousAlbum(env, {
+  albumId,
+  uploadTokenHash,
+  shareTokenHash,
+  nowMs = Date.now()
+} = {}) {
+  const db = assertD1Binding(env);
+  const cleanAlbumId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+  const cleanUploadHash = assertNonEmptyString(uploadTokenHash, 'uploadTokenHash', MAX_HASH_LENGTH);
+  const cleanShareHash = assertNonEmptyString(shareTokenHash, 'shareTokenHash', MAX_HASH_LENGTH);
+
+  const publishedAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + PUBLISH_EXPIRATION_SECONDS * 1000).toISOString();
+
+  const sql = `
+    UPDATE albums
+    SET
+      status = 'published',
+      share_token_hash = ?,
+      upload_token_hash = NULL,
+      updated_at = ?,
+      published_at = ?,
+      expires_at = ?,
+      revoked_at = NULL
+    WHERE id = ?
+      AND upload_token_hash = ?
+      AND status = 'draft'
+      AND (upload_token_expires_at IS NULL OR upload_token_expires_at > ?)
+    RETURNING
+      id, owner_id, upload_token_hash, upload_token_expires_at,
+      share_token_hash, status, created_at, updated_at, published_at, expires_at, revoked_at
+  `;
+
+  const row = await executeD1('publishAnonymousAlbum', () =>
+    db
+      .prepare(sql)
+      .bind(
+        cleanShareHash,
+        publishedAt,
+        publishedAt,
+        expiresAt,
+        cleanAlbumId,
+        cleanUploadHash,
+        publishedAt
+      )
+      .first()
+  );
+
+  return mapAlbumRow(row);
+}
+
+export async function getShareableAlbumByTokenHash(env, shareTokenHash) {
+  const db = assertD1Binding(env);
+  const cleanHash = assertNonEmptyString(shareTokenHash, 'shareTokenHash', MAX_HASH_LENGTH);
+
+  const sql = `
+    SELECT
+      id, owner_id, share_token_hash, status, created_at, updated_at, published_at, expires_at, revoked_at
+    FROM albums
+    WHERE share_token_hash = ?
+    LIMIT 1
+  `;
+
+  const row = await executeD1('getShareableAlbumByTokenHash', () => db.prepare(sql).bind(cleanHash).first());
+  return mapAlbumRow(row);
+}
+
+export async function getAlbumImageByIdAndAlbum(env, { imageId, albumId } = {}) {
+  const db = assertD1Binding(env);
+  const cleanImageId = assertNonEmptyString(imageId, 'imageId', MAX_ID_LENGTH);
+  const cleanAlbumId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+
+  const sql = `
+    SELECT id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
+    FROM album_images
+    WHERE id = ? AND album_id = ?
+    LIMIT 1
+  `;
+
+  const row = await executeD1('getAlbumImageByIdAndAlbum', () =>
+    db.prepare(sql).bind(cleanImageId, cleanAlbumId).first()
+  );
+  return mapAlbumImageRow(row);
 }
