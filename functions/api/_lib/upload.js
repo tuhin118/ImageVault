@@ -3,6 +3,7 @@ import { ApiError } from './errors.js';
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB
 const MAX_FILENAME_LENGTH = 255;
 const MAX_AVIF_FTYP_INSPECT_BYTES = 512;
+const INITIAL_BUFFER_BYTES = 64 * 1024; // 64 KiB initial buffer before signature verification
 
 const ALLOWED_IMAGE_MIMES = new Set([
   'image/jpeg',
@@ -35,7 +36,6 @@ export function validateUploadFilename(request) {
     throw new ApiError(400, 'INVALID_FILENAME', `Filename must be between 1 and ${MAX_FILENAME_LENGTH} characters.`);
   }
 
-  // Reject path separators, traversal, and ASCII control characters
   for (let i = 0; i < trimmed.length; i++) {
     const code = trimmed.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) {
@@ -52,7 +52,7 @@ export function validateUploadFilename(request) {
 
 export function checkPreliminaryContentLength(request) {
   const raw = request.headers.get('Content-Length');
-  if (raw === null) return;
+  if (raw === null) return null;
 
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
@@ -60,12 +60,16 @@ export function checkPreliminaryContentLength(request) {
   }
 
   const declared = Number(trimmed);
+  if (!Number.isSafeInteger(declared)) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'Invalid Content-Length header.');
+  }
   if (declared === 0) {
     throw new ApiError(400, 'INVALID_OBJECT_BODY', 'Image request body must not be empty.');
   }
   if (declared > MAX_UPLOAD_BYTES) {
     throw new ApiError(413, 'PAYLOAD_TOO_LARGE', 'Declared upload size exceeds 25 MiB limit.');
   }
+  return declared;
 }
 
 function readFourCC(bytes, offset) {
@@ -141,29 +145,23 @@ export function checkImageSignature(mime, bytes, isFinal = false) {
   }
 }
 
-function collectHeadBytes(chunks, limit) {
-  const out = new Uint8Array(limit);
-  let written = 0;
-  for (const chunk of chunks) {
-    const take = Math.min(chunk.byteLength, limit - written);
-    if (take <= 0) break;
-    out.set(chunk.subarray(0, take), written);
-    written += take;
-  }
-  return out;
-}
-
 export async function readAndValidateImageStream(request, declaredMime) {
-  checkPreliminaryContentLength(request);
+  const declaredLength = checkPreliminaryContentLength(request);
 
   if (!request.body) {
     throw new ApiError(400, 'INVALID_OBJECT_BODY', 'Image request body must not be empty.');
   }
 
   const reader = request.body.getReader();
-  const chunks = [];
+  const initialSize = declaredLength !== null
+    ? Math.min(declaredLength, INITIAL_BUFFER_BYTES)
+    : INITIAL_BUFFER_BYTES;
+
+  // Single bounded buffer eliminates parallel chunks[] + final merged Uint8Array double allocation
+  let buffer = new Uint8Array(Math.max(initialSize, MAX_AVIF_FTYP_INSPECT_BYTES));
   let totalBytes = 0;
   let signatureVerified = false;
+  let resizedToDeclared = false;
 
   try {
     while (true) {
@@ -171,52 +169,69 @@ export async function readAndValidateImageStream(request, declaredMime) {
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
-      totalBytes += value.byteLength;
-      if (totalBytes > MAX_UPLOAD_BYTES) {
+      const nextTotal = totalBytes + value.byteLength;
+      if (nextTotal > MAX_UPLOAD_BYTES) {
+        buffer = null;
         await reader.cancel().catch(() => {});
         throw new ApiError(413, 'PAYLOAD_TOO_LARGE', 'Image exceeds maximum 25 MiB upload limit.');
       }
 
-      chunks.push(value);
+      if (nextTotal > buffer.byteLength) {
+        const doubled = Math.min(MAX_UPLOAD_BYTES, buffer.byteLength * 2);
+        const targetCap = Math.min(MAX_UPLOAD_BYTES, Math.max(doubled, nextTotal));
+        const nextBuffer = new Uint8Array(targetCap);
+        nextBuffer.set(buffer.subarray(0, totalBytes), 0);
+        buffer = nextBuffer;
+      }
+
+      buffer.set(value, totalBytes);
+      totalBytes = nextTotal;
 
       if (!signatureVerified) {
-        const peekBytes = collectHeadBytes(chunks, Math.min(totalBytes, MAX_AVIF_FTYP_INSPECT_BYTES));
-        const sigStatus = checkImageSignature(declaredMime, peekBytes, false);
+        const peekView = buffer.subarray(0, Math.min(totalBytes, MAX_AVIF_FTYP_INSPECT_BYTES));
+        const sigStatus = checkImageSignature(declaredMime, peekView, false);
         if (sigStatus === 'invalid') {
+          buffer = null;
           await reader.cancel().catch(() => {});
           throw new ApiError(415, 'UNSUPPORTED_MEDIA_TYPE', 'File binary signature does not match declared image MIME type.');
         }
         if (sigStatus === 'valid') {
           signatureVerified = true;
+          if (!resizedToDeclared && declaredLength !== null && declaredLength > buffer.byteLength) {
+            const nextBuffer = new Uint8Array(declaredLength);
+            nextBuffer.set(buffer.subarray(0, totalBytes), 0);
+            buffer = nextBuffer;
+            resizedToDeclared = true;
+          }
         }
       }
     }
   } catch (err) {
+    buffer = null;
     if (err instanceof ApiError) throw err;
     await reader.cancel().catch(() => {});
     throw new ApiError(400, 'INVALID_REQUEST', 'Unable to read image upload stream.');
   }
 
   if (totalBytes === 0) {
+    buffer = null;
     throw new ApiError(400, 'INVALID_OBJECT_BODY', 'Image request body must not be empty.');
   }
 
   if (!signatureVerified) {
-    const peekBytes = collectHeadBytes(chunks, Math.min(totalBytes, MAX_AVIF_FTYP_INSPECT_BYTES));
-    if (checkImageSignature(declaredMime, peekBytes, true) !== 'valid') {
+    const peekView = buffer.subarray(0, Math.min(totalBytes, MAX_AVIF_FTYP_INSPECT_BYTES));
+    if (checkImageSignature(declaredMime, peekView, true) !== 'valid') {
+      buffer = null;
       throw new ApiError(415, 'UNSUPPORTED_MEDIA_TYPE', 'File binary signature does not match declared image MIME type.');
     }
   }
 
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const bytes = totalBytes === buffer.byteLength
+    ? buffer
+    : buffer.subarray(0, totalBytes);
 
   return {
-    bytes: merged,
+    bytes,
     sizeBytes: totalBytes,
     contentType: declaredMime
   };
