@@ -1,3 +1,12 @@
 name = "imagevault"
 compatibility_date = "2026-12-09"
 pages_build_output_dir = "."
+
+# Cloudflare D1 Database Binding (Step 3.1)
+# Replace <CLOUDFLARE_D1_DATABASE_ID> with the real Database ID from Cloudflare Dashboard
+# (or `npx wrangler d1 create imagevault-db`) before running remote migrations or production deploys.
+[[d1_databases]]
+binding = "VAULT_DB"
+database_name = "imagevault-db"
+database_id = "<CLOUDFLARE_D1_DATABASE_ID>"
+migrations_dir = "migrations"
