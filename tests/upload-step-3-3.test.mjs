@@ -5,20 +5,52 @@ import { onRequest as apiMiddleware } from '../functions/api/_middleware.js';
 import { onRequest as uploadHandler } from '../functions/api/albums/[albumId]/images.js';
 import { MAX_UPLOAD_BYTES } from '../functions/api/_lib/upload.js';
 
+// Self-created valid 2-frame animated GIF89a fixture (2x2 px, #000000 and #00FF88, NETSCAPE2.0 loop)
+const ANIMATED_GIF_2FRAME_FIXTURE = new Uint8Array([
+  // Header: GIF89a
+  0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+  // Logical Screen Descriptor: 2x2, GCT flag=1 (2 colors)
+  0x02, 0x00, 0x02, 0x00, 0x80, 0x00, 0x00,
+  // Global Color Table: color 0 (#000000), color 1 (#00FF88)
+  0x00, 0x00, 0x00, 0x00, 0xff, 0x88,
+  // Netscape 2.0 Application Extension (infinite loop)
+  0x21, 0xff, 0x0b,
+  0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30,
+  0x03, 0x01, 0x00, 0x00, 0x00,
+  // Frame 1: Graphic Control Extension (100ms delay) + Image Descriptor + LZW data (4x color 0)
+  0x21, 0xf9, 0x04, 0x04, 0x0a, 0x00, 0x00, 0x00,
+  0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+  0x02, 0x02, 0x84, 0x51, 0x00,
+  // Frame 2: Graphic Control Extension (100ms delay) + Image Descriptor + LZW data (4x color 1)
+  0x21, 0xf9, 0x04, 0x04, 0x0a, 0x00, 0x00, 0x00,
+  0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+  0x02, 0x02, 0x8c, 0x53, 0x00,
+  // GIF Trailer
+  0x3b
+]);
+
 const SIGNATURES = {
   'image/jpeg': new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]),
   'image/png': new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
   'image/webp': new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]),
-  'image/gif': new Uint8Array([
-    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
-    0x21, 0xff, 0x0b, 0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30, 0x3b
-  ]),
+  'image/gif': ANIMATED_GIF_2FRAME_FIXTURE,
   'image/avif': new Uint8Array([
     0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
     0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
     0x6d, 0x69, 0x66, 0x31, 0x61, 0x76, 0x69, 0x66
   ])
 };
+
+function countGifFrames(bytes) {
+  // Count Graphic Control Extension blocks (0x21 0xF9 0x04) preceding each animated frame
+  let gceCount = 0;
+  for (let i = 0; i + 2 < bytes.length; i++) {
+    if (bytes[i] === 0x21 && bytes[i + 1] === 0xf9 && bytes[i + 2] === 0x04) {
+      gceCount++;
+    }
+  }
+  return gceCount;
+}
 
 function createMockD1(initialAlbums = []) {
   const albums = new Map(initialAlbums.map((a) => [a.id, { ...a }]));
@@ -102,7 +134,9 @@ function createMockR2() {
     get deleteCalls() { return deleteCalls; },
     async put(key, body, options = {}) {
       putCalls++;
-      const bytes = body instanceof Uint8Array ? new Uint8Array(body) : new Uint8Array(body);
+      const bytes = body instanceof Uint8Array
+        ? new Uint8Array(body)
+        : new Uint8Array(body);
       const entry = {
         key,
         bytes,
@@ -132,7 +166,7 @@ function runUpload(request, { albumId = 'alb_draft', env = {}, auth = null } = {
     request,
     env,
     params: { albumId },
-    data: auth ? { auth } : {},
+    data: auth !== null && auth !== undefined ? { auth } : {},
     next: () => uploadHandler(context)
   };
   return apiMiddleware(context);
@@ -183,19 +217,28 @@ function baseAlbums() {
   ];
 }
 
-test('1. Unauthenticated request is rejected with 401 and performs zero DB/R2 writes', async () => {
+test('1. Unauthenticated and invalid auth context requests fail closed with 401 before DB/R2', async () => {
   const db = createMockD1(baseAlbums());
   const bucket = createMockR2();
-  const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
+
+  const makeReq = () => new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'photo.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'photo.jpg',
+      'Authorization': 'Bearer fake-token',
+      'Cookie': 'session=fake-cookie'
+    },
     body: SIGNATURES['image/jpeg']
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: null });
-  assert.equal(res.status, 401);
-  const body = await res.json();
-  assert.equal(body.error.code, 'UNAUTHENTICATED');
+  for (const badAuth of [null, {}, { ownerId: '' }, { ownerId: '../admin' }, { ownerId: 123 }]) {
+    const res = await runUpload(makeReq(), { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: badAuth });
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.equal(body.error.code, 'UNAUTHENTICATED');
+  }
+
   assert.equal(bucket.putCalls, 0);
   assert.equal(db.images.size, 0);
 });
@@ -204,7 +247,6 @@ test('2. Client-supplied ownerId cannot bypass authentication or authorization',
   const db = createMockD1(baseAlbums());
   const bucket = createMockR2();
 
-  // Unauthenticated with spoofed X-Owner-Id header
   const spoofHeaderReq = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
     headers: {
@@ -217,7 +259,6 @@ test('2. Client-supplied ownerId cannot bypass authentication or authorization',
   const res1 = await runUpload(spoofHeaderReq, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res1.status, 401);
 
-  // Authenticated as owner_a attempting spoofed query ownerId=owner_b
   const spoofQueryReq = new Request('https://imagevault.pages.dev/api/albums/alb_other_owner/images?ownerId=owner_b', {
     method: 'POST',
     headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'photo.jpg' },
@@ -433,7 +474,46 @@ test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Leng
   assert.equal(bucket.putCalls, 0);
 });
 
-test('14 & 18. D1 insert failure triggers R2 cleanup and masks internal DB/R2 errors', async () => {
+test('13b. Multi-chunk valid upload without Content-Length preserves exact bytes via bounded buffer', async () => {
+  const db = createMockD1(baseAlbums());
+  const bucket = createMockR2();
+
+  // 150 KiB multi-chunk PNG stream without Content-Length
+  const totalPayloadSize = 150 * 1024;
+  const fullExpected = new Uint8Array(totalPayloadSize);
+  fullExpected.set(SIGNATURES['image/png'], 0);
+  for (let i = SIGNATURES['image/png'].length; i < totalPayloadSize; i++) {
+    fullExpected[i] = i % 251;
+  }
+
+  let offset = 0;
+  const chunkedStream = new ReadableStream({
+    pull(controller) {
+      if (offset >= totalPayloadSize) {
+        controller.close();
+        return;
+      }
+      const nextEnd = Math.min(totalPayloadSize, offset + 24 * 1024);
+      controller.enqueue(fullExpected.subarray(offset, nextEnd));
+      offset = nextEnd;
+    }
+  });
+
+  const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/png', 'X-Image-Filename': 'chunked.png' },
+    body: chunkedStream,
+    duplex: 'half'
+  });
+
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  assert.equal(res.status, 201);
+  const storedEntry = [...bucket.objects.values()][0];
+  assert.equal(storedEntry.size, totalPayloadSize);
+  assert.deepEqual(storedEntry.bytes, fullExpected);
+});
+
+test('14. D1 insert failure triggers R2 cleanup and masks internal DB error', async () => {
   const baseDb = createMockD1(baseAlbums());
   const db = {
     ...baseDb,
@@ -470,6 +550,75 @@ test('14 & 18. D1 insert failure triggers R2 cleanup and masks internal DB/R2 er
   assert.equal(bucket.objects.size, 0);
 });
 
+test('14b. D1 failure followed by R2 cleanup failure returns safe error and minimal safe operational log', async () => {
+  const baseDb = createMockD1(baseAlbums());
+  const db = {
+    ...baseDb,
+    prepare(sql) {
+      if (sql.includes('INSERT INTO album_images')) {
+        return {
+          bind() {
+            return {
+              async first() {
+                throw new Error('SQLITE_ABORT: /internal/d1/secret_db_node_xyz');
+              }
+            };
+          }
+        };
+      }
+      return baseDb.prepare(sql);
+    }
+  };
+
+  const baseBucket = createMockR2();
+  const bucket = {
+    ...baseBucket,
+    async put(key, body, options) {
+      return baseBucket.put(key, body, options);
+    },
+    async delete() {
+      throw new Error('R2_DELETE_INTERNAL: secret_bucket_token_abc /internal/r2/path');
+    }
+  };
+
+  const loggedCalls = [];
+  const originalConsoleError = console.error;
+  console.error = (...args) => loggedCalls.push(args);
+
+  try {
+    const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'cleanup_fail.jpg' },
+      body: SIGNATURES['image/jpeg']
+    });
+
+    const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+    assert.equal(res.status, 500);
+
+    const rawBody = await res.text();
+    const parsed = JSON.parse(rawBody);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error.code, 'DATABASE_ERROR');
+    assert.equal(parsed.error.message, 'Database operation failed.');
+
+    // No raw D1/R2 errors, secrets, or internal paths in response
+    for (const forbidden of ['SQLITE_ABORT', 'secret_db_node_xyz', 'R2_DELETE_INTERNAL', 'secret_bucket_token_abc', '/internal/']) {
+      assert.equal(rawBody.includes(forbidden), false);
+    }
+
+    // Cleanup failure operational log must contain only minimal safe metadata (requestId + errorName)
+    const cleanupLog = loggedCalls.find((entry) => entry[0] === 'R2 rollback cleanup failed');
+    assert.ok(cleanupLog);
+    assert.deepEqual(Object.keys(cleanupLog[1]).sort(), ['errorName', 'requestId']);
+    const serializedLogs = JSON.stringify(loggedCalls);
+    for (const forbidden of ['secret_bucket_token_abc', 'secret_db_node_xyz', 'albums/alb_draft/', 'owner_a']) {
+      assert.equal(serializedLogs.includes(forbidden), false);
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
 test('15. R2 storage failure prevents any D1 image metadata insert', async () => {
   const db = createMockD1(baseAlbums());
   const failingBucket = {
@@ -493,22 +642,28 @@ test('15. R2 storage failure prevents any D1 image metadata insert', async () =>
   assert.equal(db.images.size, 0);
 });
 
-test('16. Original bytes and animated GIF bytes are stored byte-for-byte intact in R2', async () => {
+test('16. Multi-frame animated GIF89a fixture preserves all frames and exact bytes in R2', async () => {
   const db = createMockD1(baseAlbums());
   const bucket = createMockR2();
-  const gifBytes = SIGNATURES['image/gif'];
+
+  // Verify fixture genuinely holds multiple animated frames before upload
+  assert.equal(countGifFrames(ANIMATED_GIF_2FRAME_FIXTURE), 2);
+  assert.equal(new TextDecoder().decode(ANIMATED_GIF_2FRAME_FIXTURE.subarray(22, 33)), 'NETSCAPE2.0');
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/gif', 'X-Image-Filename': 'anim.gif' },
-    body: gifBytes
+    headers: { 'Content-Type': 'image/gif', 'X-Image-Filename': 'animated_2frame.gif' },
+    body: ANIMATED_GIF_2FRAME_FIXTURE
   });
 
   const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
   assert.equal(res.status, 201);
+
   const storedEntry = [...bucket.objects.values()][0];
-  assert.deepEqual(storedEntry.bytes, gifBytes);
   assert.equal(storedEntry.httpMetadata.contentType, 'image/gif');
+  assert.equal(storedEntry.size, ANIMATED_GIF_2FRAME_FIXTURE.byteLength);
+  assert.equal(countGifFrames(storedEntry.bytes), 2);
+  assert.deepEqual(storedEntry.bytes, ANIMATED_GIF_2FRAME_FIXTURE);
 });
 
 test('17. CORS preflight and POST behavior enforce configured origin allowlist', async () => {
