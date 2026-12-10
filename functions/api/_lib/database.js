@@ -112,7 +112,6 @@ function mapDatabaseException(err, operationName) {
 
   const rawMessage = typeof err?.message === 'string' ? err.message : '';
 
-  // Log only safe operational context; never log SQL params, bound values, or raw SQLite messages
   console.error('D1 operation error', {
     operation: operationName,
     errorName: typeof err?.name === 'string' ? err.name : 'Error'
@@ -281,7 +280,6 @@ export async function updateAlbumStatus(env, {
     `;
     bindings = ['published', cleanHash, timestamp, timestamp, cleanAlbumId, cleanOwnerId];
   } else if (cleanStatus === 'revoked') {
-    // Invalidate share_token_hash permanently on revocation without affecting other records
     sql = `
       UPDATE albums
       SET status = ?, share_token_hash = NULL, updated_at = ?, revoked_at = ?
@@ -353,7 +351,6 @@ export async function addAlbumImage(env, {
     return mapAlbumImageRow(row);
   }
 
-  // Atomic next-position assignment preserves original upload order
   const sql = `
     INSERT INTO album_images (
       id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
@@ -367,6 +364,57 @@ export async function addAlbumImage(env, {
     db
       .prepare(sql)
       .bind(cleanId, cleanAlbumId, cleanAlbumId, cleanR2Key, cleanFilename, cleanContentType, cleanSizeBytes, timestamp)
+      .first()
+  );
+  return mapAlbumImageRow(row);
+}
+
+export async function addDraftAlbumImage(env, {
+  id,
+  albumId,
+  ownerId,
+  r2Key,
+  originalFilename,
+  contentType,
+  sizeBytes,
+  now
+} = {}) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(id, 'id', MAX_ID_LENGTH);
+  const cleanAlbumId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+  const cleanOwnerId = assertNonEmptyString(ownerId, 'ownerId', MAX_ID_LENGTH);
+  const cleanR2Key = assertNonEmptyString(r2Key, 'r2Key', MAX_R2_KEY_LENGTH);
+  const cleanFilename = assertNonEmptyString(originalFilename, 'originalFilename', MAX_FILENAME_LENGTH);
+  const cleanContentType = assertValidContentType(contentType);
+  const cleanSizeBytes = assertValidSizeBytes(sizeBytes);
+  const timestamp = assertValidTimestamp(now, 'now');
+
+  const sql = `
+    INSERT INTO album_images (
+      id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
+    )
+    SELECT
+      ?, ?, COALESCE((SELECT MAX(position) + 1 FROM album_images WHERE album_id = ?), 0), ?, ?, ?, ?, ?
+    FROM albums
+    WHERE id = ? AND owner_id = ? AND status = 'draft'
+    RETURNING id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
+  `;
+
+  const row = await executeD1('addDraftAlbumImage', () =>
+    db
+      .prepare(sql)
+      .bind(
+        cleanId,
+        cleanAlbumId,
+        cleanAlbumId,
+        cleanR2Key,
+        cleanFilename,
+        cleanContentType,
+        cleanSizeBytes,
+        timestamp,
+        cleanAlbumId,
+        cleanOwnerId
+      )
       .first()
   );
   return mapAlbumImageRow(row);
