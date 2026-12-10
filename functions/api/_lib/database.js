@@ -165,6 +165,7 @@ export async function createAlbum(env, {
     throw new ApiError(400, 'INVALID_INPUT', 'Published album requires shareTokenHash.');
   }
 
+  const persistedHash = cleanStatus === 'revoked' ? null : cleanHash;
   const publishedAt = cleanStatus === 'published' ? timestamp : null;
   const revokedAt = cleanStatus === 'revoked' ? timestamp : null;
 
@@ -178,7 +179,7 @@ export async function createAlbum(env, {
   const row = await executeD1('createAlbum', () =>
     db
       .prepare(sql)
-      .bind(albumId, cleanOwnerId, cleanHash, cleanStatus, timestamp, timestamp, publishedAt, revokedAt)
+      .bind(albumId, cleanOwnerId, persistedHash, cleanStatus, timestamp, timestamp, publishedAt, revokedAt)
       .first()
   );
 
@@ -208,6 +209,8 @@ export async function getAlbumByShareTokenHash(env, shareTokenHash) {
     SELECT id, owner_id, share_token_hash, status, created_at, updated_at, published_at, revoked_at
     FROM albums
     WHERE share_token_hash = ?
+      AND status = 'published'
+      AND revoked_at IS NULL
     LIMIT 1
   `;
 
@@ -278,9 +281,10 @@ export async function updateAlbumStatus(env, {
     `;
     bindings = ['published', cleanHash, timestamp, timestamp, cleanAlbumId, cleanOwnerId];
   } else if (cleanStatus === 'revoked') {
+    // Invalidate share_token_hash permanently on revocation without affecting other records
     sql = `
       UPDATE albums
-      SET status = ?, updated_at = ?, revoked_at = ?
+      SET status = ?, share_token_hash = NULL, updated_at = ?, revoked_at = ?
       WHERE id = ? AND owner_id = ?
       RETURNING id, owner_id, share_token_hash, status, created_at, updated_at, published_at, revoked_at
     `;
