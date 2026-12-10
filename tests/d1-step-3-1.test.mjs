@@ -60,7 +60,11 @@ function createMockD1() {
     }
 
     if (normalized.startsWith('SELECT id, owner_id, share_token_hash, status') && normalized.includes('WHERE share_token_hash = ?')) {
-      const match = [...albums.values()].find((a) => a.share_token_hash === params[0]) || null;
+      const requirePublished = normalized.includes("status = 'published'") && normalized.includes('revoked_at IS NULL');
+      const match = [...albums.values()].find((a) =>
+        a.share_token_hash === params[0]
+        && (!requirePublished || (a.status === 'published' && a.revoked_at === null))
+      ) || null;
       return { results: match ? [match] : [], meta: { changes: 0 } };
     }
 
@@ -106,6 +110,9 @@ function createMockD1() {
       } else if (status === 'revoked') {
         const [, updatedAt, revokedAt] = params;
         existing.status = 'revoked';
+        if (normalized.includes('share_token_hash = NULL')) {
+          existing.share_token_hash = null;
+        }
         existing.updated_at = updatedAt;
         existing.revoked_at = revokedAt;
       } else {
@@ -203,6 +210,7 @@ function createMockD1() {
   }
 
   return {
+    albums,
     recordedQueries,
     prepare(sql) {
       let boundParams = [];
@@ -277,6 +285,114 @@ test('Prepared statements bind untrusted strings safely without SQL interpolatio
   assert.equal(lastQuery.params[0], sqliPayload);
 });
 
+test('Album revocation invalidates share_token_hash and blocks lookup with old token (mock D1)', async () => {
+  const mockDb = createMockD1();
+  const env = { VAULT_DB: mockDb };
+
+  await createAlbum(env, {
+    id: 'alb_revoke_1',
+    ownerId: 'owner_a',
+    status: 'published',
+    shareTokenHash: 'sha256_old_token_1',
+    now: '2026-12-10T05:00:00.000Z'
+  });
+
+  // Active album lookup works prior to revocation
+  const beforeRevoke = await getAlbumByShareTokenHash(env, 'sha256_old_token_1');
+  assert.equal(beforeRevoke.id, 'alb_revoke_1');
+  assert.equal(beforeRevoke.status, 'published');
+
+  // Revoke album
+  const revoked = await updateAlbumStatus(env, {
+    albumId: 'alb_revoke_1',
+    ownerId: 'owner_a',
+    status: 'revoked',
+    now: '2026-12-10T05:10:00.000Z'
+  });
+  assert.equal(revoked.status, 'revoked');
+  assert.equal(revoked.shareTokenHash, null);
+  assert.equal(revoked.revokedAt, '2026-12-10T05:10:00.000Z');
+
+  // Persisted album record no longer holds share_token_hash
+  const stored = await getAlbumById(env, 'alb_revoke_1');
+  assert.equal(stored.shareTokenHash, null);
+
+  // Old share token lookup fails after revocation
+  const afterRevokeLookup = await getAlbumByShareTokenHash(env, 'sha256_old_token_1');
+  assert.equal(afterRevokeLookup, null);
+
+  // Defense-in-depth: even if a legacy revoked row still carried a hash, lookup rejects non-published rows
+  mockDb.albums.get('alb_revoke_1').share_token_hash = 'sha256_legacy_stale_token';
+  const legacyRevokedLookup = await getAlbumByShareTokenHash(env, 'sha256_legacy_stale_token');
+  assert.equal(legacyRevokedLookup, null);
+});
+
+test('Revoking one album keeps other active albums, tokens, and images intact (mock D1)', async () => {
+  const mockDb = createMockD1();
+  const env = { VAULT_DB: mockDb };
+
+  await createAlbum(env, {
+    id: 'alb_target',
+    ownerId: 'owner_a',
+    status: 'published',
+    shareTokenHash: 'sha256_target_token',
+    now: '2026-12-10T05:00:00.000Z'
+  });
+  await createAlbum(env, {
+    id: 'alb_active_other',
+    ownerId: 'owner_a',
+    status: 'published',
+    shareTokenHash: 'sha256_other_active_token',
+    now: '2026-12-10T05:01:00.000Z'
+  });
+
+  await addAlbumImage(env, {
+    id: 'img_target_1',
+    albumId: 'alb_target',
+    position: 0,
+    r2Key: 'albums/alb_target/img_1.jpg',
+    originalFilename: 'target.jpg',
+    contentType: 'image/jpeg',
+    sizeBytes: 1024,
+    now: '2026-12-10T05:02:00.000Z'
+  });
+  await addAlbumImage(env, {
+    id: 'img_other_1',
+    albumId: 'alb_active_other',
+    position: 0,
+    r2Key: 'albums/alb_active_other/img_1.png',
+    originalFilename: 'other.png',
+    contentType: 'image/png',
+    sizeBytes: 2048,
+    now: '2026-12-10T05:03:00.000Z'
+  });
+
+  await updateAlbumStatus(env, {
+    albumId: 'alb_target',
+    ownerId: 'owner_a',
+    status: 'revoked',
+    now: '2026-12-10T05:05:00.000Z'
+  });
+
+  // Target album token invalidated
+  assert.equal(await getAlbumByShareTokenHash(env, 'sha256_target_token'), null);
+
+  // Other active album and its token & images remain completely untouched
+  const otherLookup = await getAlbumByShareTokenHash(env, 'sha256_other_active_token');
+  assert.equal(otherLookup.id, 'alb_active_other');
+  assert.equal(otherLookup.status, 'published');
+  assert.equal(otherLookup.shareTokenHash, 'sha256_other_active_token');
+  assert.equal(otherLookup.revokedAt, null);
+
+  const otherImages = await listAlbumImages(env, 'alb_active_other');
+  assert.equal(otherImages.length, 1);
+  assert.equal(otherImages[0].id, 'img_other_1');
+
+  const targetImages = await listAlbumImages(env, 'alb_target');
+  assert.equal(targetImages.length, 1);
+  assert.equal(targetImages[0].id, 'img_target_1');
+});
+
 test('Album lifecycle operations work with owner scoping and cascade cleanup (mock D1)', async () => {
   const mockDb = createMockD1();
   const env = { VAULT_DB: mockDb };
@@ -323,6 +439,7 @@ test('Album lifecycle operations work with owner scoping and cascade cleanup (mo
     now: '2026-12-10T05:10:00.000Z'
   });
   assert.equal(revoked.status, 'revoked');
+  assert.equal(revoked.shareTokenHash, null);
   assert.equal(revoked.revokedAt, '2026-12-10T05:10:00.000Z');
 
   const delResult = await deleteAlbumById(env, { albumId: 'alb_100', ownerId: 'owner_a' });
@@ -340,7 +457,6 @@ test('Album images preserve original upload ordering via position', async () => 
     now: '2026-12-10T05:00:00.000Z'
   });
 
-  // Insert out-of-order explicit positions, then auto-position
   await addAlbumImage(env, {
     id: 'img_2',
     albumId: 'alb_ord',
@@ -437,11 +553,10 @@ test('Invalid inputs are rejected with 400 INVALID_INPUT before executing D1 que
     (err) => err instanceof ApiError && err.status === 400 && err.code === 'INVALID_INPUT'
   );
 
-  // Zero queries executed for rejected inputs
   assert.equal(mockDb.recordedQueries.length, 0);
 });
 
-test('Database exceptions and internal SQLite details are masked from callers', async () => {
+test('Database exceptions on revocation and lookup are safely masked', async () => {
   const mockDb = createMockD1();
   const env = { VAULT_DB: mockDb };
 
@@ -453,7 +568,6 @@ test('Database exceptions and internal SQLite details are masked from callers', 
     now: '2026-12-10T05:00:00.000Z'
   });
 
-  // Duplicate unique share_token_hash triggers masked 409 DATABASE_CONFLICT
   await assert.rejects(
     () => createAlbum(env, {
       id: 'alb_dup_2',
@@ -470,7 +584,6 @@ test('Database exceptions and internal SQLite details are masked from callers', 
       && !err.message.includes('secret_hash_value')
   );
 
-  // Unexpected internal D1 driver error masks raw exception details
   const failingEnv = {
     VAULT_DB: {
       prepare() {
@@ -499,6 +612,32 @@ test('Database exceptions and internal SQLite details are masked from callers', 
       && err.message === 'Database operation failed.'
       && !err.message.includes('SQLITE_CANTOPEN')
       && !err.message.includes('secret_db_path')
+  );
+
+  await assert.rejects(
+    () => updateAlbumStatus(failingEnv, {
+      albumId: 'alb_dup',
+      ownerId: 'owner_a',
+      status: 'revoked',
+      now: '2026-12-10T05:02:00.000Z'
+    }),
+    (err) =>
+      err instanceof ApiError
+      && err.status === 500
+      && err.code === 'DATABASE_ERROR'
+      && err.message === 'Database operation failed.'
+      && !err.message.includes('SQLITE_CANTOPEN')
+      && !err.message.includes('secret_db_path')
+  );
+
+  await assert.rejects(
+    () => getAlbumByShareTokenHash(failingEnv, 'secret_hash_value'),
+    (err) =>
+      err instanceof ApiError
+      && err.status === 500
+      && err.code === 'DATABASE_ERROR'
+      && err.message === 'Database operation failed.'
+      && !err.message.includes('secret_hash_value')
   );
 });
 
