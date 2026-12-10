@@ -37,7 +37,6 @@ export function evaluateCors(request, env = {}) {
   const requestOriginHeader = request.headers.get('Origin');
   const baseHeaders = { Vary: 'Origin' };
 
-  // Non-browser / direct same-host requests without an Origin header
   if (requestOriginHeader === null) {
     return {
       allowed: true,
@@ -59,10 +58,8 @@ export function evaluateCors(request, env = {}) {
   let isAllowed = false;
 
   if (hasExplicitConfig) {
-    // Strictly allow only server-configured ImageVault origins
     isAllowed = allowedOrigins.has(normalizedRequestOrigin);
   } else {
-    // Fallback when ALLOWED_ORIGIN is unset: allow only exact same-origin from canonical request.url
     try {
       const requestUrlOrigin = new URL(request.url).origin;
       isAllowed = normalizedRequestOrigin === requestUrlOrigin;
@@ -85,8 +82,8 @@ export function evaluateCors(request, env = {}) {
     headers: {
       ...baseHeaders,
       'Access-Control-Allow-Origin': normalizedRequestOrigin,
-      'Access-Control-Allow-Methods': 'GET, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Image-Filename',
       'Access-Control-Max-Age': '600'
     }
   };
