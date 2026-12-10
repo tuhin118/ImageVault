@@ -2,8 +2,8 @@
 
 **ImageVault** is a lightweight, mobile-first Progressive Web App (PWA) designed with a futuristic Black + Neon Green (`#05070A` / `#00FF88` / `#063D2A`) glassmorphism interface. Phase 1 provides the client-side IndexedDB v2 vault and offline App Shell; Phase 2 builds the Cloudflare Pages Functions backend foundation (Step 2.2), Automated API Tests (Step 2.3), D1 Database Integration (Step 3.1), R2 Storage Foundation (Step 3.2), and Secure Image Upload API (Step 3.3).
 
-> **Current Implementation Stage:** Phase 1 + Phase 2 Step 2.2, 2.3, 3.1, 3.2 & 3.3 (Secure Upload API)  
-> **Not Yet Implemented:** Owner login/session creation, album publishing API, public album page, share URL endpoint, and public image delivery.
+> **Current Implementation Stage:** Phase 1 + Phase 2 Step 2.2, 2.3, 3.1, 3.2 & 3.3 (Secure Upload API — Security Hardened)  
+> **Not Yet Implemented:** Owner login/session creation, authentication middleware, album publishing API, public album page, share URL endpoint, and public image delivery.
 
 ---
 
@@ -41,7 +41,7 @@ imagevault/
 │           ├── errors.js
 │           ├── response.js
 │           ├── storage.js     (R2 private bucket ops)
-│           ├── upload.js      (Stream size <=25 MiB, binary signature & filename validation)
+│           ├── upload.js      (Bounded single-buffer <=25 MiB stream, binary signature & filename validation)
 │           └── validation.js
 ├── tests/
 │   ├── api-step-2-2.test.mjs
