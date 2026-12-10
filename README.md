@@ -1,54 +1,45 @@
-# ImageVault (v1.0 — Phase 2 Step 3.3)
+# ImageVault (v1.0 — Phase 2 Step 3.4)
 
-**ImageVault** is a lightweight, mobile-first Progressive Web App (PWA) designed with a futuristic Black + Neon Green (`#05070A` / `#00FF88` / `#063D2A`) glassmorphism interface. Phase 1 provides the client-side IndexedDB v2 vault and offline App Shell; Phase 2 builds the Cloudflare Pages Functions backend foundation (Step 2.2), Automated API Tests (Step 2.3), D1 Database Integration (Step 3.1), R2 Storage Foundation (Step 3.2), and Secure Image Upload API (Step 3.3).
+**ImageVault** is a lightweight, mobile-first Progressive Web App (PWA) built with Cloudflare Pages, Cloudflare Pages Functions, D1, and private R2 storage.
 
-> **Current Implementation Stage:** Phase 1 + Phase 2 Step 2.2, 2.3, 3.1, 3.2 & 3.3 (Secure Upload API — Security Hardened)  
-> **Not Yet Implemented:** Owner login/session creation, authentication middleware, album publishing API, public album page, share URL endpoint, and public image delivery.
+> **Current Implementation Stage:** Phase 1 + Phase 2 Step 2.2, 2.3, 3.1, 3.2, 3.3 & 3.4 (Anonymous Album Lifecycle, AI-Compatible Public Sharing & 3-Hour Expiration)  
+> **Status:** Implementation Pending Security Review (Not Yet Production Ready)
 
 ---
 
-## Project Structure
+## Step 3.4 Workflow Overview (No Login / No Registration)
 
-```text
-imagevault/
-├── index.html
-├── manifest.json
-├── sw.js
-├── _headers
-├── _routes.json
-├── wrangler.toml
-├── package.json
-├── README.md
-├── migrations/
-│   └── 0001_initial_schema.sql
-├── .github/
-│   └── workflows/
-│       ├── api-tests.yml
-│       └── generate-icons.yml
-├── functions/
-│   └── api/
-│       ├── _middleware.js
-│       ├── health.js
-│       ├── [[path]].js
-│       ├── albums/
-│       │   └── [albumId]/
-│       │       └── images.js  (POST /api/albums/{albumId}/images)
-│       └── _lib/
-│           ├── auth.js        (Fail-closed trusted ownerId guard)
-│           ├── cors.js        (Origin allowlist for GET, POST, OPTIONS)
-│           ├── database.js    (D1 binding guard, prepared statements, atomic draft insert)
-│           ├── env.js
-│           ├── errors.js
-│           ├── response.js
-│           ├── storage.js     (R2 private bucket ops)
-│           ├── upload.js      (Bounded single-buffer <=25 MiB stream, binary signature & filename validation)
-│           └── validation.js
-├── tests/
-│   ├── api-step-2-2.test.mjs
-│   ├── d1-step-3-1.test.mjs
-│   ├── r2-step-3-2.test.mjs
-│   └── upload-step-3-3.test.mjs
-├── icons/
-├── scripts/
-├── css/
-└── js/
+1. `POST /api/albums` — Creates an anonymous `draft` album (`owner_id = NULL`) and returns a high-entropy `uploadToken` **once** (only its SHA-256 hash is stored in D1; valid for 1 hour).
+2. `POST /api/albums/{albumId}/images` — Validates `Authorization: Bearer <uploadToken>`, enforces `25 MiB` stream byte limit + binary image signature (`JPEG/PNG/WebP/GIF/AVIF`), caps each album at `20` images / `100 MiB`, stores original bytes in private R2 (`VAULT_BUCKET`), and inserts ordered metadata into D1 (`album_images`).
+3. `POST /api/albums/{albumId}/publish` — Validates `uploadToken`, ensures the album is non-empty and all objects exist in R2, invalidates `upload_token_hash`, sets `published_at` and `expires_at = published_at + 10,800s` (3 hours UTC), and returns a distinct `shareUrl` (`/a/{shareToken}`).
+4. `GET / HEAD /a/{shareToken}` — Server-rendered, JavaScript-free HTML5 page listing images in original upload order (`<img src="/media/{shareToken}/{imageId}">`), returning `410 Gone` once expired.
+5. `GET / HEAD /media/{shareToken}/{imageId}` — Streams original untouched bytes (including animated GIFs) from private R2 with `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`, returning `410 Gone` after expiration.
+6. `cleanup-worker/` — Cron Worker (`*/5 * * * *` UTC) that claims expired published albums using an atomic `cleanup_lock_until` lease, deletes R2 objects idempotently, and deletes D1 records only after all R2 deletions succeed.
+
+---
+
+## Cloudflare Dashboard Configuration Required
+
+1. **D1 Database (`VAULT_DB`):**
+   - Apply both `migrations/0001_initial_schema.sql` and `migrations/0002_anonymous_album_expiration.sql`.
+   - Bind `VAULT_DB` to both the **ImageVault Pages project** and the **imagevault-cleanup-worker** (replacing `<CLOUDFLARE_D1_DATABASE_ID>` in `wrangler.toml` and `cleanup-worker/wrangler.toml`).
+2. **Private R2 Bucket (`VAULT_BUCKET`):**
+   - Bind `imagevault-originals` as `VAULT_BUCKET` on both the **ImageVault Pages project** and **imagevault-cleanup-worker**.
+   - Keep public R2 access strictly **disabled**.
+3. **Free Cloudflare WAF Rate Limiting (Recommended Edge Layer):**
+   - In **Cloudflare Dashboard → Security → WAF → Rate limiting rules**, add a free-tier rule covering `/api/albums*`, `/a/*`, and `/media/*` in front of the built-in D1 hashed-IP `rate_limits` table.
+4. **Cleanup Worker Deployment:**
+   - Deploy `cleanup-worker/` separately as a Cloudflare Worker with Cron Trigger `*/5 * * * *`.
+
+---
+
+## Automated Verification (GitHub Actions)
+
+`npm test` (`node --test tests/*.test.mjs`) runs automatically via `.github/workflows/api-tests.yml` across:
+- `tests/api-step-2-2.test.mjs`
+- `tests/d1-step-3-1.test.mjs`
+- `tests/r2-step-3-2.test.mjs`
+- `tests/upload-step-3-3.test.mjs`
+- `tests/share-expiration-cleanup-step-3-4.test.mjs`
+
+> **Important:** Automated tests use in-memory D1 and R2 mocks and do not constitute live Cloudflare D1/R2/Cron runtime verification.
