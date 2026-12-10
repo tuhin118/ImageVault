@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'imagevault-';
-const CACHE_NAME = 'imagevault-shell-v1.0.3';
+const CACHE_NAME = 'imagevault-shell-v1.0.4';
 
 const CORE_SHELL_ASSETS = [
   './',
@@ -65,9 +65,17 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache backend /api/* responses inside the static App Shell cache
+  // Never cache dynamic backend /api/*, /a/* share pages, or /media/* assets in App Shell
   const apiBasePath = new URL('./api/', self.location.href).pathname;
-  if (url.pathname.startsWith(apiBasePath)) return;
+  const shareBasePath = new URL('./a/', self.location.href).pathname;
+  const mediaBasePath = new URL('./media/', self.location.href).pathname;
+  if (
+    url.pathname.startsWith(apiBasePath)
+    || url.pathname.startsWith(shareBasePath)
+    || url.pathname.startsWith(mediaBasePath)
+  ) {
+    return;
+  }
 
   // Navigation requests: Network-first with cached App Shell fallback for offline support
   if (request.mode === 'navigate') {
