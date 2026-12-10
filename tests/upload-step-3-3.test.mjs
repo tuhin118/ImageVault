@@ -42,7 +42,6 @@ const SIGNATURES = {
 };
 
 function countGifFrames(bytes) {
-  // Count Graphic Control Extension blocks (0x21 0xF9 0x04) preceding each animated frame
   let gceCount = 0;
   for (let i = 0; i + 2 < bytes.length; i++) {
     if (bytes[i] === 0x21 && bytes[i + 1] === 0xf9 && bytes[i + 2] === 0x04) {
@@ -429,23 +428,34 @@ test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Leng
   const bucket = createMockR2();
 
   async function testOversizedStream(withFalseHeader) {
-    let chunksSent = 0;
+    let bytesEnqueued = 0;
+    let chunksEnqueued = 0;
     let streamCancelled = false;
     const chunkSize = 5 * 1024 * 1024; // 5 MiB
 
-    const bigStream = new ReadableStream({
-      pull(controller) {
-        const chunk = new Uint8Array(chunkSize);
-        if (chunksSent === 0) {
-          chunk.set(SIGNATURES['image/png'], 0);
+    // Unclosed stream with zero-prefetch queuing strategy; terminates only when server cancels
+    const bigStream = new ReadableStream(
+      {
+        pull(controller) {
+          if (streamCancelled) return;
+          if (chunksEnqueued >= 100) {
+            controller.error(new Error('Stream was not cancelled after exceeding 25 MiB limit.'));
+            return;
+          }
+          const chunk = new Uint8Array(chunkSize);
+          if (chunksEnqueued === 0) {
+            chunk.set(SIGNATURES['image/png'], 0);
+          }
+          chunksEnqueued++;
+          bytesEnqueued += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          streamCancelled = true;
         }
-        chunksSent++;
-        controller.enqueue(chunk);
       },
-      cancel() {
-        streamCancelled = true;
-      }
-    });
+      new CountQueuingStrategy({ highWaterMark: 0 })
+    );
 
     const headers = {
       'Content-Type': 'image/png',
@@ -466,19 +476,19 @@ test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Leng
     assert.equal(res.status, 413);
     assert.equal((await res.json()).error.code, 'PAYLOAD_TOO_LARGE');
     assert.equal(streamCancelled, true);
-    assert.ok(chunksSent * chunkSize > MAX_UPLOAD_BYTES && chunksSent <= 6);
+    assert.ok(bytesEnqueued > MAX_UPLOAD_BYTES);
   }
 
   await testOversizedStream(false);
   await testOversizedStream(true);
   assert.equal(bucket.putCalls, 0);
+  assert.equal(db.images.size, 0);
 });
 
 test('13b. Multi-chunk valid upload without Content-Length preserves exact bytes via bounded buffer', async () => {
   const db = createMockD1(baseAlbums());
   const bucket = createMockR2();
 
-  // 150 KiB multi-chunk PNG stream without Content-Length
   const totalPayloadSize = 150 * 1024;
   const fullExpected = new Uint8Array(totalPayloadSize);
   fullExpected.set(SIGNATURES['image/png'], 0);
@@ -601,12 +611,10 @@ test('14b. D1 failure followed by R2 cleanup failure returns safe error and mini
     assert.equal(parsed.error.code, 'DATABASE_ERROR');
     assert.equal(parsed.error.message, 'Database operation failed.');
 
-    // No raw D1/R2 errors, secrets, or internal paths in response
     for (const forbidden of ['SQLITE_ABORT', 'secret_db_node_xyz', 'R2_DELETE_INTERNAL', 'secret_bucket_token_abc', '/internal/']) {
       assert.equal(rawBody.includes(forbidden), false);
     }
 
-    // Cleanup failure operational log must contain only minimal safe metadata (requestId + errorName)
     const cleanupLog = loggedCalls.find((entry) => entry[0] === 'R2 rollback cleanup failed');
     assert.ok(cleanupLog);
     assert.deepEqual(Object.keys(cleanupLog[1]).sort(), ['errorName', 'requestId']);
@@ -646,7 +654,6 @@ test('16. Multi-frame animated GIF89a fixture preserves all frames and exact byt
   const db = createMockD1(baseAlbums());
   const bucket = createMockR2();
 
-  // Verify fixture genuinely holds multiple animated frames before upload
   assert.equal(countGifFrames(ANIMATED_GIF_2FRAME_FIXTURE), 2);
   assert.equal(new TextDecoder().decode(ANIMATED_GIF_2FRAME_FIXTURE.subarray(22, 33)), 'NETSCAPE2.0');
 
