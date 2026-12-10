@@ -3,29 +3,26 @@ import assert from 'node:assert/strict';
 
 import { onRequest as apiMiddleware } from '../functions/api/_middleware.js';
 import { onRequest as uploadHandler } from '../functions/api/albums/[albumId]/images.js';
+import { hashTokenSha256 } from '../functions/api/_lib/auth.js';
 import { MAX_UPLOAD_BYTES } from '../functions/api/_lib/upload.js';
 
-// Self-created valid 2-frame animated GIF89a fixture (2x2 px, #000000 and #00FF88, NETSCAPE2.0 loop)
+const DRAFT_TOKEN = 'draft_upload_token_0123456789abcdef_0123456789';
+const OTHER_ALBUM_TOKEN = 'other_upload_token_0123456789abcdef_0123456789';
+const EXPIRED_TOKEN = 'expired_upload_token_0123456789abc_0123456789';
+
 const ANIMATED_GIF_2FRAME_FIXTURE = new Uint8Array([
-  // Header: GIF89a
   0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
-  // Logical Screen Descriptor: 2x2, GCT flag=1 (2 colors)
   0x02, 0x00, 0x02, 0x00, 0x80, 0x00, 0x00,
-  // Global Color Table: color 0 (#000000), color 1 (#00FF88)
   0x00, 0x00, 0x00, 0x00, 0xff, 0x88,
-  // Netscape 2.0 Application Extension (infinite loop)
   0x21, 0xff, 0x0b,
   0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30,
   0x03, 0x01, 0x00, 0x00, 0x00,
-  // Frame 1: Graphic Control Extension (100ms delay) + Image Descriptor + LZW data (4x color 0)
   0x21, 0xf9, 0x04, 0x04, 0x0a, 0x00, 0x00, 0x00,
   0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
   0x02, 0x02, 0x84, 0x51, 0x00,
-  // Frame 2: Graphic Control Extension (100ms delay) + Image Descriptor + LZW data (4x color 1)
   0x21, 0xf9, 0x04, 0x04, 0x0a, 0x00, 0x00, 0x00,
   0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
   0x02, 0x02, 0x8c, 0x53, 0x00,
-  // GIF Trailer
   0x3b
 ]);
 
@@ -54,27 +51,56 @@ function countGifFrames(bytes) {
 function createMockD1(initialAlbums = []) {
   const albums = new Map(initialAlbums.map((a) => [a.id, { ...a }]));
   const images = new Map();
+  const rateLimits = new Map();
 
   function runStatement(sql, params) {
     const normalized = sql.replace(/\s+/g, ' ').trim();
 
-    if (normalized.startsWith('SELECT id, owner_id, share_token_hash, status') && normalized.includes('WHERE id = ?')) {
+    if (normalized.startsWith('INSERT INTO rate_limits')) {
+      const [bucketKey, windowStart] = params;
+      const existing = rateLimits.get(bucketKey);
+      let count = 1;
+      if (existing && existing.window_start === windowStart) {
+        count = existing.request_count + 1;
+      }
+      rateLimits.set(bucketKey, { bucket_key: bucketKey, window_start: windowStart, request_count: count });
+      return { results: [{ request_count: count }], meta: { changes: 1 } };
+    }
+
+    if (normalized.startsWith('SELECT id, owner_id, upload_token_hash')) {
       const row = albums.get(params[0]) || null;
       return { results: row ? [row] : [], meta: { changes: 0 } };
     }
 
-    if (normalized.startsWith('INSERT INTO album_images') && normalized.includes("WHERE id = ? AND owner_id = ? AND status = 'draft'")) {
-      const [id, albumId, , r2Key, originalFilename, contentType, sizeBytes, createdAt, checkAlbumId, checkOwnerId] = params;
+    if (normalized.startsWith('SELECT COUNT(*) AS image_count')) {
+      const albumId = params[0];
+      const albumImgs = [...images.values()].filter((img) => img.album_id === albumId);
+      const totalBytes = albumImgs.reduce((sum, img) => sum + img.size_bytes, 0);
+      return { results: [{ image_count: albumImgs.length, total_bytes: totalBytes }], meta: { changes: 0 } };
+    }
+
+    if (normalized.startsWith('INSERT INTO album_images') && normalized.includes('AND upload_token_hash = ?')) {
+      const [
+        id, albumId, , r2Key, originalFilename, contentType, sizeBytes, createdAt,
+        checkAlbumId, checkUploadHash, checkNow, , maxImages, , incomingSize, maxBytes
+      ] = params;
       const album = albums.get(checkAlbumId);
-      if (!album || album.owner_id !== checkOwnerId || album.status !== 'draft') {
+      const albumImgs = [...images.values()].filter((img) => img.album_id === albumId);
+      const totalBytes = albumImgs.reduce((sum, img) => sum + img.size_bytes, 0);
+
+      if (
+        !album
+        || album.upload_token_hash !== checkUploadHash
+        || album.status !== 'draft'
+        || (album.upload_token_expires_at && album.upload_token_expires_at <= checkNow)
+        || albumImgs.length >= maxImages
+        || totalBytes + incomingSize > maxBytes
+      ) {
         return { results: [], meta: { changes: 0 } };
       }
 
-      const existingPos = [...images.values()]
-        .filter((img) => img.album_id === albumId)
-        .map((img) => img.position);
+      const existingPos = albumImgs.map((img) => img.position);
       const position = existingPos.length > 0 ? Math.max(...existingPos) + 1 : 0;
-
       const row = {
         id,
         album_id: albumId,
@@ -133,9 +159,7 @@ function createMockR2() {
     get deleteCalls() { return deleteCalls; },
     async put(key, body, options = {}) {
       putCalls++;
-      const bytes = body instanceof Uint8Array
-        ? new Uint8Array(body)
-        : new Uint8Array(body);
+      const bytes = body instanceof Uint8Array ? new Uint8Array(body) : new Uint8Array(body);
       const entry = {
         key,
         bytes,
@@ -160,184 +184,227 @@ function createMockR2() {
   };
 }
 
-function runUpload(request, { albumId = 'alb_draft', env = {}, auth = null } = {}) {
+function runUpload(request, { albumId = 'alb_draft', env = {} } = {}) {
   const context = {
     request,
     env,
     params: { albumId },
-    data: auth !== null && auth !== undefined ? { auth } : {},
+    data: {},
     next: () => uploadHandler(context)
   };
   return apiMiddleware(context);
 }
 
-function baseAlbums() {
+async function baseAlbums() {
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const pastIso = new Date(Date.now() - 60_000).toISOString();
   return [
     {
       id: 'alb_draft',
-      owner_id: 'owner_a',
+      owner_id: null,
+      upload_token_hash: await hashTokenSha256(DRAFT_TOKEN),
+      upload_token_expires_at: futureIso,
       share_token_hash: null,
       status: 'draft',
       created_at: '2026-12-10T06:00:00.000Z',
       updated_at: '2026-12-10T06:00:00.000Z',
       published_at: null,
+      expires_at: null,
       revoked_at: null
     },
     {
       id: 'alb_published',
-      owner_id: 'owner_a',
-      share_token_hash: 'hash_123',
+      owner_id: null,
+      upload_token_hash: await hashTokenSha256(DRAFT_TOKEN),
+      upload_token_expires_at: futureIso,
+      share_token_hash: 'share_hash_123',
       status: 'published',
       created_at: '2026-12-10T06:00:00.000Z',
       updated_at: '2026-12-10T06:00:00.000Z',
       published_at: '2026-12-10T06:01:00.000Z',
+      expires_at: '2026-12-10T09:01:00.000Z',
       revoked_at: null
     },
     {
       id: 'alb_revoked',
-      owner_id: 'owner_a',
+      owner_id: null,
+      upload_token_hash: await hashTokenSha256(DRAFT_TOKEN),
+      upload_token_expires_at: futureIso,
       share_token_hash: null,
       status: 'revoked',
       created_at: '2026-12-10T06:00:00.000Z',
       updated_at: '2026-12-10T06:00:00.000Z',
       published_at: null,
+      expires_at: null,
       revoked_at: '2026-12-10T06:02:00.000Z'
     },
     {
-      id: 'alb_other_owner',
-      owner_id: 'owner_b',
+      id: 'alb_expired_token',
+      owner_id: null,
+      upload_token_hash: await hashTokenSha256(EXPIRED_TOKEN),
+      upload_token_expires_at: pastIso,
+      share_token_hash: null,
+      status: 'draft',
+      created_at: '2026-12-10T04:00:00.000Z',
+      updated_at: '2026-12-10T04:00:00.000Z',
+      published_at: null,
+      expires_at: null,
+      revoked_at: null
+    },
+    {
+      id: 'alb_other',
+      owner_id: null,
+      upload_token_hash: await hashTokenSha256(OTHER_ALBUM_TOKEN),
+      upload_token_expires_at: futureIso,
       share_token_hash: null,
       status: 'draft',
       created_at: '2026-12-10T06:00:00.000Z',
       updated_at: '2026-12-10T06:00:00.000Z',
       published_at: null,
+      expires_at: null,
       revoked_at: null
     }
   ];
 }
 
-test('1. Unauthenticated and invalid auth context requests fail closed with 401 before DB/R2', async () => {
-  const db = createMockD1(baseAlbums());
+test('1. Missing or invalid Bearer token returns 401 before DB/R2 writes', async () => {
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
-  const makeReq = () => new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
+  const makeReq = (headers = {}) => new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
     headers: {
       'Content-Type': 'image/jpeg',
       'X-Image-Filename': 'photo.jpg',
-      'Authorization': 'Bearer fake-token',
-      'Cookie': 'session=fake-cookie'
+      ...headers
     },
     body: SIGNATURES['image/jpeg']
   });
 
-  for (const badAuth of [null, {}, { ownerId: '' }, { ownerId: '../admin' }, { ownerId: 123 }]) {
-    const res = await runUpload(makeReq(), { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: badAuth });
+  for (const hdr of [
+    {},
+    { Authorization: 'Basic abc' },
+    { Authorization: 'Bearer short' },
+    { Authorization: `Bearer ${OTHER_ALBUM_TOKEN}` }
+  ]) {
+    const res = await runUpload(makeReq(hdr), { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
     assert.equal(res.status, 401);
-    const body = await res.json();
-    assert.equal(body.error.code, 'UNAUTHENTICATED');
+    assert.equal((await res.json()).error.code, 'UNAUTHENTICATED');
   }
 
   assert.equal(bucket.putCalls, 0);
   assert.equal(db.images.size, 0);
 });
 
-test('2. Client-supplied ownerId cannot bypass authentication or authorization', async () => {
-  const db = createMockD1(baseAlbums());
+test('2. Client-supplied ownerId or token query parameters cannot bypass token authorization', async () => {
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
-  const spoofHeaderReq = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
+  const spoofHeaderReq = new Request('https://imagevault.pages.dev/api/albums/alb_other/images', {
     method: 'POST',
     headers: {
       'Content-Type': 'image/jpeg',
       'X-Image-Filename': 'photo.jpg',
-      'X-Owner-Id': 'owner_a'
+      'X-Owner-Id': 'owner_a',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
     },
     body: SIGNATURES['image/jpeg']
   });
-  const res1 = await runUpload(spoofHeaderReq, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
+  const res1 = await runUpload(spoofHeaderReq, {
+    albumId: 'alb_other',
+    env: { VAULT_DB: db, VAULT_BUCKET: bucket }
+  });
   assert.equal(res1.status, 401);
 
-  const spoofQueryReq = new Request('https://imagevault.pages.dev/api/albums/alb_other_owner/images?ownerId=owner_b', {
+  const queryTokenReq = new Request(`https://imagevault.pages.dev/api/albums/alb_draft/images?token=${DRAFT_TOKEN}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'photo.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'photo.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: SIGNATURES['image/jpeg']
   });
-  const res2 = await runUpload(spoofQueryReq, {
-    albumId: 'alb_other_owner',
-    env: { VAULT_DB: db, VAULT_BUCKET: bucket },
-    auth: { ownerId: 'owner_a' }
-  });
+  const res2 = await runUpload(queryTokenReq, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res2.status, 400);
   assert.equal(bucket.putCalls, 0);
 });
 
 test('3. Missing D1 or R2 binding returns 503 safely', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
   const makeReq = () => new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'photo.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'photo.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: SIGNATURES['image/jpeg']
   });
 
-  const missingDbRes = await runUpload(makeReq(), { env: { VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  const missingDbRes = await runUpload(makeReq(), { env: { VAULT_BUCKET: bucket } });
   assert.equal(missingDbRes.status, 503);
   assert.equal((await missingDbRes.json()).error.code, 'DATABASE_UNAVAILABLE');
 
-  const missingR2Res = await runUpload(makeReq(), { env: { VAULT_DB: db }, auth: { ownerId: 'owner_a' } });
+  const missingR2Res = await runUpload(makeReq(), { env: { VAULT_DB: db } });
   assert.equal(missingR2Res.status, 503);
   assert.equal((await missingR2Res.json()).error.code, 'STORAGE_UNAVAILABLE');
 });
 
-test('4 & 5. Missing album and wrong-owner album return identical non-leaking 404 ALBUM_NOT_FOUND', async () => {
-  const db = createMockD1(baseAlbums());
+test('4 & 5. Nonexistent album returns 401 (no existence leak) and expired upload token returns 401', async () => {
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
-  const makeReq = (id) => new Request(`https://imagevault.pages.dev/api/albums/${id}/images`, {
+  const missingReq = new Request('https://imagevault.pages.dev/api/albums/alb_nonexistent/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'photo.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'photo.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: SIGNATURES['image/jpeg']
   });
-
-  const missingRes = await runUpload(makeReq('alb_nonexistent'), {
+  const missingRes = await runUpload(missingReq, {
     albumId: 'alb_nonexistent',
-    env: { VAULT_DB: db, VAULT_BUCKET: bucket },
-    auth: { ownerId: 'owner_a' }
+    env: { VAULT_DB: db, VAULT_BUCKET: bucket }
   });
-  const wrongOwnerRes = await runUpload(makeReq('alb_other_owner'), {
-    albumId: 'alb_other_owner',
-    env: { VAULT_DB: db, VAULT_BUCKET: bucket },
-    auth: { ownerId: 'owner_a' }
+  assert.equal(missingRes.status, 401);
+
+  const expiredReq = new Request('https://imagevault.pages.dev/api/albums/alb_expired_token/images', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'photo.jpg',
+      Authorization: `Bearer ${EXPIRED_TOKEN}`
+    },
+    body: SIGNATURES['image/jpeg']
   });
-
-  assert.equal(missingRes.status, 404);
-  assert.equal(wrongOwnerRes.status, 404);
-
-  const b1 = await missingRes.json();
-  const b2 = await wrongOwnerRes.json();
-  assert.equal(b1.error.code, 'ALBUM_NOT_FOUND');
-  assert.equal(b2.error.code, 'ALBUM_NOT_FOUND');
-  assert.equal(b1.error.message, b2.error.message);
+  const expiredRes = await runUpload(expiredReq, {
+    albumId: 'alb_expired_token',
+    env: { VAULT_DB: db, VAULT_BUCKET: bucket }
+  });
+  assert.equal(expiredRes.status, 401);
+  assert.equal((await expiredRes.json()).error.code, 'UPLOAD_TOKEN_EXPIRED');
   assert.equal(bucket.putCalls, 0);
 });
 
 test('6. Published and revoked albums reject uploads with 409 ALBUM_NOT_EDITABLE', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
   for (const albumId of ['alb_published', 'alb_revoked']) {
     const req = new Request(`https://imagevault.pages.dev/api/albums/${albumId}/images`, {
       method: 'POST',
-      headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'photo.jpg' },
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Image-Filename': 'photo.jpg',
+        Authorization: `Bearer ${DRAFT_TOKEN}`
+      },
       body: SIGNATURES['image/jpeg']
     });
-    const res = await runUpload(req, {
-      albumId,
-      env: { VAULT_DB: db, VAULT_BUCKET: bucket },
-      auth: { ownerId: 'owner_a' }
-    });
+    const res = await runUpload(req, { albumId, env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
     assert.equal(res.status, 409);
     assert.equal((await res.json()).error.code, 'ALBUM_NOT_EDITABLE');
   }
@@ -345,7 +412,7 @@ test('6. Published and revoked albums reject uploads with 409 ALBUM_NOT_EDITABLE
 });
 
 test('7 & 8. Valid draft album accepts sequential uploads for all 5 allowed MIME signatures', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
   const mimes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
 
@@ -355,17 +422,13 @@ test('7 & 8. Valid draft album accepts sequential uploads for all 5 allowed MIME
       method: 'POST',
       headers: {
         'Content-Type': mime,
-        'X-Image-Filename': `image_${i}.bin`
+        'X-Image-Filename': `image_${i}.bin`,
+        Authorization: `Bearer ${DRAFT_TOKEN}`
       },
       body: SIGNATURES[mime]
     });
 
-    const res = await runUpload(req, {
-      albumId: 'alb_draft',
-      env: { VAULT_DB: db, VAULT_BUCKET: bucket },
-      auth: { ownerId: 'owner_a' }
-    });
-
+    const res = await runUpload(req, { albumId: 'alb_draft', env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
     assert.equal(res.status, 201);
     assert.equal(res.headers.get('Cache-Control'), 'no-store, no-cache, must-revalidate');
     const body = await res.json();
@@ -380,7 +443,7 @@ test('7 & 8. Valid draft album accepts sequential uploads for all 5 allowed MIME
 });
 
 test('9. MIME and binary signature mismatch cancels stream and rejects with 415', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
   let streamCancelled = false;
 
@@ -395,12 +458,16 @@ test('9. MIME and binary signature mismatch cancels stream and rejects with 415'
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/png', 'X-Image-Filename': 'fake.png' },
+    headers: {
+      'Content-Type': 'image/png',
+      'X-Image-Filename': 'fake.png',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: spoofStream,
     duplex: 'half'
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res.status, 415);
   assert.equal(streamCancelled, true);
   assert.equal(bucket.putCalls, 0);
@@ -408,32 +475,35 @@ test('9. MIME and binary signature mismatch cancels stream and rejects with 415'
 });
 
 test('10. Empty body is rejected with 400 INVALID_OBJECT_BODY', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'empty.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'empty.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: new Uint8Array(0)
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res.status, 400);
   assert.equal((await res.json()).error.code, 'INVALID_OBJECT_BODY');
   assert.equal(bucket.putCalls, 0);
 });
 
 test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Length cancels stream with 413', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
   async function testOversizedStream(withFalseHeader) {
     let bytesEnqueued = 0;
     let chunksEnqueued = 0;
     let streamCancelled = false;
-    const chunkSize = 5 * 1024 * 1024; // 5 MiB
+    const chunkSize = 5 * 1024 * 1024;
 
-    // Unclosed stream with zero-prefetch queuing strategy; terminates only when server cancels
     const bigStream = new ReadableStream(
       {
         pull(controller) {
@@ -459,7 +529,8 @@ test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Leng
 
     const headers = {
       'Content-Type': 'image/png',
-      'X-Image-Filename': 'bomb.png'
+      'X-Image-Filename': 'bomb.png',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
     };
     if (withFalseHeader) {
       headers['Content-Length'] = '128';
@@ -472,7 +543,7 @@ test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Leng
       duplex: 'half'
     });
 
-    const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+    const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
     assert.equal(res.status, 413);
     assert.equal((await res.json()).error.code, 'PAYLOAD_TOO_LARGE');
     assert.equal(streamCancelled, true);
@@ -486,7 +557,7 @@ test('11, 12 & 13. Oversized stream (>25 MiB) without or with false Content-Leng
 });
 
 test('13b. Multi-chunk valid upload without Content-Length preserves exact bytes via bounded buffer', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
   const totalPayloadSize = 150 * 1024;
@@ -511,12 +582,16 @@ test('13b. Multi-chunk valid upload without Content-Length preserves exact bytes
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/png', 'X-Image-Filename': 'chunked.png' },
+    headers: {
+      'Content-Type': 'image/png',
+      'X-Image-Filename': 'chunked.png',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: chunkedStream,
     duplex: 'half'
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res.status, 201);
   const storedEntry = [...bucket.objects.values()][0];
   assert.equal(storedEntry.size, totalPayloadSize);
@@ -524,7 +599,7 @@ test('13b. Multi-chunk valid upload without Content-Length preserves exact bytes
 });
 
 test('14. D1 insert failure triggers R2 cleanup and masks internal DB error', async () => {
-  const baseDb = createMockD1(baseAlbums());
+  const baseDb = createMockD1(await baseAlbums());
   const db = {
     ...baseDb,
     prepare(sql) {
@@ -546,11 +621,15 @@ test('14. D1 insert failure triggers R2 cleanup and masks internal DB error', as
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'rollback.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'rollback.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: SIGNATURES['image/jpeg']
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res.status, 500);
   const raw = await res.text();
   assert.equal(raw.includes('SQLITE_IOERR'), false);
@@ -561,7 +640,7 @@ test('14. D1 insert failure triggers R2 cleanup and masks internal DB error', as
 });
 
 test('14b. D1 failure followed by R2 cleanup failure returns safe error and minimal safe operational log', async () => {
-  const baseDb = createMockD1(baseAlbums());
+  const baseDb = createMockD1(await baseAlbums());
   const db = {
     ...baseDb,
     prepare(sql) {
@@ -598,11 +677,15 @@ test('14b. D1 failure followed by R2 cleanup failure returns safe error and mini
   try {
     const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
       method: 'POST',
-      headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'cleanup_fail.jpg' },
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Image-Filename': 'cleanup_fail.jpg',
+        Authorization: `Bearer ${DRAFT_TOKEN}`
+      },
       body: SIGNATURES['image/jpeg']
     });
 
-    const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+    const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
     assert.equal(res.status, 500);
 
     const rawBody = await res.text();
@@ -619,7 +702,7 @@ test('14b. D1 failure followed by R2 cleanup failure returns safe error and mini
     assert.ok(cleanupLog);
     assert.deepEqual(Object.keys(cleanupLog[1]).sort(), ['errorName', 'requestId']);
     const serializedLogs = JSON.stringify(loggedCalls);
-    for (const forbidden of ['secret_bucket_token_abc', 'secret_db_node_xyz', 'albums/alb_draft/', 'owner_a']) {
+    for (const forbidden of ['secret_bucket_token_abc', 'secret_db_node_xyz', 'albums/alb_draft/', DRAFT_TOKEN]) {
       assert.equal(serializedLogs.includes(forbidden), false);
     }
   } finally {
@@ -628,7 +711,7 @@ test('14b. D1 failure followed by R2 cleanup failure returns safe error and mini
 });
 
 test('15. R2 storage failure prevents any D1 image metadata insert', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const failingBucket = {
     async put() { throw new Error('R2_INTERNAL: secret_bucket_node'); },
     async get() { return null; },
@@ -638,11 +721,15 @@ test('15. R2 storage failure prevents any D1 image metadata insert', async () =>
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/jpeg', 'X-Image-Filename': 'r2fail.jpg' },
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Image-Filename': 'r2fail.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: SIGNATURES['image/jpeg']
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: failingBucket }, auth: { ownerId: 'owner_a' } });
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: failingBucket } });
   assert.equal(res.status, 500);
   const raw = await res.text();
   assert.equal(raw.includes('R2_INTERNAL'), false);
@@ -651,7 +738,7 @@ test('15. R2 storage failure prevents any D1 image metadata insert', async () =>
 });
 
 test('16. Multi-frame animated GIF89a fixture preserves all frames and exact bytes in R2', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
 
   assert.equal(countGifFrames(ANIMATED_GIF_2FRAME_FIXTURE), 2);
@@ -659,11 +746,15 @@ test('16. Multi-frame animated GIF89a fixture preserves all frames and exact byt
 
   const req = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
-    headers: { 'Content-Type': 'image/gif', 'X-Image-Filename': 'animated_2frame.gif' },
+    headers: {
+      'Content-Type': 'image/gif',
+      'X-Image-Filename': 'animated_2frame.gif',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
+    },
     body: ANIMATED_GIF_2FRAME_FIXTURE
   });
 
-  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket }, auth: { ownerId: 'owner_a' } });
+  const res = await runUpload(req, { env: { VAULT_DB: db, VAULT_BUCKET: bucket } });
   assert.equal(res.status, 201);
 
   const storedEntry = [...bucket.objects.values()][0];
@@ -674,7 +765,7 @@ test('16. Multi-frame animated GIF89a fixture preserves all frames and exact byt
 });
 
 test('17. CORS preflight and POST behavior enforce configured origin allowlist', async () => {
-  const db = createMockD1(baseAlbums());
+  const db = createMockD1(await baseAlbums());
   const bucket = createMockR2();
   const env = {
     VAULT_DB: db,
@@ -690,18 +781,19 @@ test('17. CORS preflight and POST behavior enforce configured origin allowlist',
   assert.equal(preflightRes.status, 204);
   assert.equal(preflightRes.headers.get('Access-Control-Allow-Origin'), 'https://app.imagevault.test');
   assert.match(preflightRes.headers.get('Access-Control-Allow-Methods'), /POST/);
-  assert.match(preflightRes.headers.get('Access-Control-Allow-Headers'), /X-Image-Filename/);
+  assert.match(preflightRes.headers.get('Access-Control-Allow-Headers'), /Authorization/);
 
   const disallowed = new Request('https://imagevault.pages.dev/api/albums/alb_draft/images', {
     method: 'POST',
     headers: {
       Origin: 'https://evil.example',
       'Content-Type': 'image/jpeg',
-      'X-Image-Filename': 'a.jpg'
+      'X-Image-Filename': 'a.jpg',
+      Authorization: `Bearer ${DRAFT_TOKEN}`
     },
     body: SIGNATURES['image/jpeg']
   });
-  const disallowedRes = await runUpload(disallowed, { env, auth: { ownerId: 'owner_a' } });
+  const disallowedRes = await runUpload(disallowed, { env });
   assert.equal(disallowedRes.status, 403);
   assert.equal(disallowedRes.headers.get('Access-Control-Allow-Origin'), null);
 });
