@@ -706,3 +706,224 @@ export async function getAlbumImageByIdAndAlbum(env, { imageId, albumId } = {}) 
   );
   return mapAlbumImageRow(row);
 }
+
+// --- Admin Management Queries (Protected by Server-Side Admin Session) ---
+
+export async function getAdminOverviewStats(env, nowMs = Date.now()) {
+  const db = assertD1Binding(env);
+  const nowIso = new Date(nowMs).toISOString();
+  const oneHourAgoIso = new Date(nowMs - 3_600_000).toISOString();
+
+  const albumSql = `
+    SELECT
+      COUNT(*) AS total_albums,
+      COALESCE(SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END), 0) AS draft_albums,
+      COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS published_albums,
+      COALESCE(SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END), 0) AS revoked_albums,
+      COALESCE(SUM(CASE WHEN status = 'published' AND expires_at IS NOT NULL AND expires_at <= ? THEN 1 ELSE 0 END), 0) AS expired_pending_cleanup,
+      COALESCE(SUM(CASE WHEN cleanup_status = 'failed' THEN 1 ELSE 0 END), 0) AS cleanup_failed_albums
+    FROM albums
+  `;
+
+  const imagesSql = `
+    SELECT
+      COUNT(*) AS total_images,
+      COALESCE(SUM(size_bytes), 0) AS total_stored_bytes
+    FROM album_images
+  `;
+
+  const usageSql = `
+    SELECT COALESCE(SUM(size_bytes), 0) AS hourly_window_bytes
+    FROM upload_usage_events
+    WHERE created_at > ?
+  `;
+
+  const [albumRes, imagesRes, usageRes] = await executeD1('getAdminOverviewStats', () =>
+    db.batch([
+      db.prepare(albumSql).bind(nowIso),
+      db.prepare(imagesSql),
+      db.prepare(usageSql).bind(oneHourAgoIso)
+    ])
+  );
+
+  const albumRow = albumRes?.results?.[0] || {};
+  const imageRow = imagesRes?.results?.[0] || {};
+  const usageRow = usageRes?.results?.[0] || {};
+
+  return {
+    totalAlbums: Number(albumRow.total_albums || 0),
+    draftAlbums: Number(albumRow.draft_albums || 0),
+    publishedAlbums: Number(albumRow.published_albums || 0),
+    revokedAlbums: Number(albumRow.revoked_albums || 0),
+    expiredPendingCleanupAlbums: Number(albumRow.expired_pending_cleanup || 0),
+    cleanupFailedAlbums: Number(albumRow.cleanup_failed_albums || 0),
+    totalImages: Number(imageRow.total_images || 0),
+    totalStoredBytes: Number(imageRow.total_stored_bytes || 0),
+    hourlyWindowBytes: Number(usageRow.hourly_window_bytes || 0),
+    serverTimeUtc: nowIso
+  };
+}
+
+export async function listAllAlbumsForAdmin(env, {
+  limit = 50,
+  offset = 0,
+  status = null,
+  nowMs = Date.now()
+} = {}) {
+  const db = assertD1Binding(env);
+  const page = assertPagination(limit, offset);
+  const nowIso = new Date(nowMs).toISOString();
+
+  const whereClause = status !== null && status !== undefined
+    ? 'WHERE a.status = ?'
+    : '';
+
+  const sql = `
+    SELECT
+      a.id,
+      a.status,
+      a.created_at,
+      a.updated_at,
+      a.published_at,
+      a.expires_at,
+      a.revoked_at,
+      a.cleanup_status,
+      a.cleanup_attempts,
+      a.cleanup_lock_until,
+      a.last_cleanup_error,
+      COUNT(i.id) AS image_count,
+      COALESCE(SUM(i.size_bytes), 0) AS total_bytes
+    FROM albums a
+    LEFT JOIN album_images i ON i.album_id = a.id
+    ${whereClause}
+    GROUP BY a.id
+    ORDER BY a.created_at DESC
+    LIMIT ? OFFSET ?
+  `;
+
+  const bindings = status !== null && status !== undefined
+    ? [assertValidStatus(status), page.limit, page.offset]
+    : [page.limit, page.offset];
+
+  const res = await executeD1('listAllAlbumsForAdmin', () => db.prepare(sql).bind(...bindings).all());
+
+  return (res?.results || []).map((row) => ({
+    id: row.id,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    publishedAt: row.published_at ?? null,
+    expiresAt: row.expires_at ?? null,
+    revokedAt: row.revoked_at ?? null,
+    isExpired: Boolean(row.expires_at && row.expires_at <= nowIso),
+    cleanupStatus: row.cleanup_status ?? 'pending',
+    cleanupAttempts: Number(row.cleanup_attempts || 0),
+    cleanupLockUntil: row.cleanup_lock_until ?? null,
+    lastCleanupError: row.last_cleanup_error ?? null,
+    imageCount: Number(row.image_count || 0),
+    totalBytes: Number(row.total_bytes || 0)
+  }));
+}
+
+export async function revokeAlbumAsAdmin(env, albumId, nowMs = Date.now()) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+  const nowIso = new Date(nowMs).toISOString();
+
+  const sql = `
+    UPDATE albums
+    SET
+      status = 'revoked',
+      share_token_hash = NULL,
+      upload_token_hash = NULL,
+      updated_at = ?,
+      revoked_at = ?
+    WHERE id = ?
+    RETURNING id, status, created_at, updated_at, published_at, expires_at, revoked_at
+  `;
+
+  const row = await executeD1('revokeAlbumAsAdmin', () =>
+    db.prepare(sql).bind(nowIso, nowIso, cleanId).first()
+  );
+
+  return row ? mapAlbumRow(row) : null;
+}
+
+export async function deleteAlbumRecordAsAdmin(env, albumId) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(albumId, 'albumId', MAX_ID_LENGTH);
+
+  const res = await executeD1('deleteAlbumRecordAsAdmin', () =>
+    db.prepare('DELETE FROM albums WHERE id = ?').bind(cleanId).run()
+  );
+  return { deleted: (res?.meta?.changes || 0) > 0 };
+}
+
+export async function listAllImagesForAdmin(env, {
+  limit = 60,
+  offset = 0,
+  nowMs = Date.now()
+} = {}) {
+  const db = assertD1Binding(env);
+  const page = assertPagination(limit, offset);
+  const nowIso = new Date(nowMs).toISOString();
+
+  const sql = `
+    SELECT
+      i.id,
+      i.album_id,
+      i.position,
+      i.original_filename,
+      i.content_type,
+      i.size_bytes,
+      i.created_at,
+      a.status AS album_status,
+      a.expires_at AS album_expires_at
+    FROM album_images i
+    INNER JOIN albums a ON a.id = i.album_id
+    ORDER BY i.created_at DESC, i.position ASC
+    LIMIT ? OFFSET ?
+  `;
+
+  const res = await executeD1('listAllImagesForAdmin', () =>
+    db.prepare(sql).bind(page.limit, page.offset).all()
+  );
+
+  return (res?.results || []).map((row) => ({
+    id: row.id,
+    albumId: row.album_id,
+    albumStatus: row.album_status,
+    albumExpiresAt: row.album_expires_at ?? null,
+    isExpired: Boolean(row.album_expires_at && row.album_expires_at <= nowIso),
+    position: row.position,
+    originalFilename: row.original_filename,
+    contentType: row.content_type,
+    sizeBytes: row.size_bytes,
+    createdAt: row.created_at
+  }));
+}
+
+export async function getImageByIdForAdmin(env, imageId) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(imageId, 'imageId', MAX_ID_LENGTH);
+
+  const sql = `
+    SELECT id, album_id, position, r2_key, original_filename, content_type, size_bytes, created_at
+    FROM album_images
+    WHERE id = ?
+    LIMIT 1
+  `;
+
+  const row = await executeD1('getImageByIdForAdmin', () => db.prepare(sql).bind(cleanId).first());
+  return mapAlbumImageRow(row);
+}
+
+export async function deleteImageRecordAsAdmin(env, imageId) {
+  const db = assertD1Binding(env);
+  const cleanId = assertNonEmptyString(imageId, 'imageId', MAX_ID_LENGTH);
+
+  const res = await executeD1('deleteImageRecordAsAdmin', () =>
+    db.prepare('DELETE FROM album_images WHERE id = ?').bind(cleanId).run()
+  );
+  return { deleted: (res?.meta?.changes || 0) > 0 };
+}
