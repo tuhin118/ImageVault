@@ -191,8 +191,15 @@ function createFullMockD1() {
       return { results: [album], meta: { changes: 1 } };
     }
 
-    if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'")) {
-      const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, batchSize] = params;
+    // Cleanup Single-Slot Fair Priority (batchSize = 1)
+    if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('WHEN cleanup_attempts = 0 THEN 0')) {
+      const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, promoteCutoffIso] = params;
+      const isPromoted = (a) =>
+        a.cleanup_attempts === 0 || (a.cleanup_status === 'failed' && a.updated_at <= promoteCutoffIso);
+      const rank = (a) => (isPromoted(a) ? 0 : 1);
+      const sortKey = (a) =>
+        a.cleanup_status === 'failed' && a.updated_at <= promoteCutoffIso ? a.updated_at : a.expires_at;
+
       const candidates = [...albums.values()]
         .filter((a) =>
           a.status === 'published'
@@ -201,8 +208,60 @@ function createFullMockD1() {
           && (a.cleanup_lock_until === null || a.cleanup_lock_until <= lockCheckIso)
           && ['pending', 'failed', 'processing'].includes(a.cleanup_status)
         )
-        .sort((a, b) => (a.cleanup_attempts - b.cleanup_attempts) || a.expires_at.localeCompare(b.expires_at))
-        .slice(0, batchSize);
+        .sort((a, b) => (rank(a) - rank(b)) || sortKey(a).localeCompare(sortKey(b)) || (a.cleanup_attempts - b.cleanup_attempts))
+        .slice(0, 1);
+
+      for (const a of candidates) {
+        a.cleanup_status = 'processing';
+        a.cleanup_lock_until = lockUntilIso;
+        a.cleanup_attempts += 1;
+        a.updated_at = nowIso;
+      }
+      return { results: candidates.map((c) => ({ ...c })), meta: { changes: candidates.length } };
+    }
+
+    // Cleanup Fresh Lane (batchSize >= 2)
+    if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('AND cleanup_attempts = 0')) {
+      const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, limit] = params;
+      const candidates = [...albums.values()]
+        .filter((a) =>
+          a.status === 'published'
+          && a.expires_at !== null
+          && a.expires_at <= expCheckIso
+          && (a.cleanup_lock_until === null || a.cleanup_lock_until <= lockCheckIso)
+          && ['pending', 'processing'].includes(a.cleanup_status)
+          && a.cleanup_attempts === 0
+        )
+        .sort((a, b) => a.expires_at.localeCompare(b.expires_at))
+        .slice(0, limit);
+
+      for (const a of candidates) {
+        a.cleanup_status = 'processing';
+        a.cleanup_lock_until = lockUntilIso;
+        a.cleanup_attempts += 1;
+        a.updated_at = nowIso;
+      }
+      return { results: candidates.map((c) => ({ ...c })), meta: { changes: candidates.length } };
+    }
+
+    // Cleanup Retry Lane (batchSize >= 2)
+    if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('AND cleanup_attempts > 0')) {
+      const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, limit] = params;
+      const candidates = [...albums.values()]
+        .filter((a) =>
+          a.status === 'published'
+          && a.expires_at !== null
+          && a.expires_at <= expCheckIso
+          && (a.cleanup_lock_until === null || a.cleanup_lock_until <= lockCheckIso)
+          && ['pending', 'failed', 'processing'].includes(a.cleanup_status)
+          && a.cleanup_attempts > 0
+        )
+        .sort((a, b) =>
+          (a.cleanup_attempts - b.cleanup_attempts)
+          || a.updated_at.localeCompare(b.updated_at)
+          || a.expires_at.localeCompare(b.expires_at)
+        )
+        .slice(0, limit);
 
       for (const a of candidates) {
         a.cleanup_status = 'processing';
@@ -359,7 +418,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   const bucket = createFullMockR2();
   const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
 
-  // 1. Create draft album anonymously
   const createRes = await callApi(
     createAlbumHandler,
     new Request('https://imagevault.pages.dev/api/albums', { method: 'POST', headers: { 'CF-Connecting-IP': '203.0.113.10' } }),
@@ -374,7 +432,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   assert.notEqual(db.albums.get(albumId).upload_token_hash, uploadToken);
   assert.equal(db.albums.get(albumId).upload_token_hash, await hashTokenSha256(uploadToken));
 
-  // 2. Upload all 5 MIME types sequentially
   const mimes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
   const uploadedIds = [];
   for (let i = 0; i < mimes.length; i++) {
@@ -400,7 +457,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
     uploadedIds.push(upBody.data.image.id);
   }
 
-  // 3. Publish album
   const pubRes = await callApi(
     publishHandler,
     new Request(`https://imagevault.pages.dev/api/albums/${albumId}/publish`, {
@@ -421,7 +477,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   const shareToken = pubBody.data.sharePath.replace('/a/', '');
   assert.notEqual(shareToken, uploadToken);
 
-  // uploadToken invalidated after publish
   const postPublishUpload = await callApi(
     uploadHandler,
     new Request(`https://imagevault.pages.dev/api/albums/${albumId}/images`, {
@@ -438,7 +493,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   );
   assert.equal(postPublishUpload.status, 401);
 
-  // shareToken cannot authorize uploads
   const shareAsUpload = await callApi(
     uploadHandler,
     new Request(`https://imagevault.pages.dev/api/albums/${albumId}/images`, {
@@ -455,7 +509,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   );
   assert.equal(shareAsUpload.status, 401);
 
-  // 4. AI-Compatible Public Share Page
   const shareRes = await sharePageHandler({
     request: new Request(`https://imagevault.pages.dev/a/${shareToken}`, { method: 'GET' }),
     env,
@@ -475,7 +528,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   assert.ok(html.indexOf(uploadedIds[0]) < html.indexOf(uploadedIds[1]));
   assert.ok(html.indexOf(uploadedIds[3]) < html.indexOf(uploadedIds[4]));
 
-  // 5. Direct Media URL (GET & HEAD for all 5 MIMEs)
   for (let i = 0; i < mimes.length; i++) {
     const mime = mimes[i];
     const imageId = uploadedIds[i];
@@ -503,7 +555,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
     assert.deepEqual(receivedBytes, FIXTURES[mime]);
   }
 
-  // Wrong imageId -> 404; wrong shareToken -> 404
   const badImgRes = await mediaHandler({
     request: new Request(`https://imagevault.pages.dev/media/${shareToken}/img_does_not_exist`, { method: 'GET' }),
     env,
@@ -518,7 +569,6 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   });
   assert.equal(badTokRes.status, 404);
 
-  // 6. Expiration (>3h) -> 410 Gone
   db.albums.get(albumId).expires_at = new Date(Date.now() - 1000).toISOString();
 
   const expiredShareRes = await sharePageHandler({
@@ -560,7 +610,6 @@ test('Empty album publish is rejected with 400 EMPTY_ALBUM and missing R2 object
   assert.equal(emptyPubRes.status, 400);
   assert.equal((await emptyPubRes.json()).error.code, 'EMPTY_ALBUM');
 
-  // Upload image then remove R2 object directly to verify publish checks R2 completeness
   const upRes = await callApi(
     uploadHandler,
     new Request(`https://imagevault.pages.dev/api/albums/${album.id}/images`, {
@@ -742,7 +791,6 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
     assert.equal(baseBucket.objects.has('albums/alb_partial/img_p1'), false);
     assert.equal(baseBucket.objects.has('albums/alb_partial/img_p2'), true);
 
-    // Add a fresh expired album; batchSize=1 must prioritize fresh (attempts=0) over failed retry (attempts=1)
     db.albums.set('alb_fresh_exp', {
       id: 'alb_fresh_exp',
       owner_id: null,
@@ -780,6 +828,139 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
   }
 });
 
+test('Fair scheduling prevents failed retry starvation under continuous incoming fresh expired albums', async () => {
+  const db = createFullMockD1();
+  const bucket = createFullMockR2();
+  const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
+  const baseMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+  // 1. Multi-item batch (batchSize=10): 12 fresh expired albums + 1 failed retry album
+  db.albums.set('alb_retry_fair', {
+    id: 'alb_retry_fair',
+    owner_id: null,
+    upload_token_hash: null,
+    upload_token_expires_at: null,
+    share_token_hash: 'retry_fair_hash',
+    status: 'published',
+    created_at: '2026-12-10T08:00:00.000Z',
+    updated_at: '2026-12-10T11:59:00.000Z',
+    published_at: '2026-12-10T08:00:00.000Z',
+    expires_at: '2026-12-10T11:00:00.000Z',
+    revoked_at: null,
+    cleanup_status: 'failed',
+    cleanup_attempts: 2,
+    cleanup_lock_until: null,
+    last_cleanup_error: 'R2_DELETE_FAILED'
+  });
+
+  for (let i = 0; i < 12; i++) {
+    const expIso = new Date(baseMs - (12 - i) * 60_000).toISOString();
+    db.albums.set(`alb_flood_${i}`, {
+      id: `alb_flood_${i}`,
+      owner_id: null,
+      upload_token_hash: null,
+      upload_token_expires_at: null,
+      share_token_hash: `flood_hash_${i}`,
+      status: 'published',
+      created_at: expIso,
+      updated_at: expIso,
+      published_at: expIso,
+      expires_at: expIso,
+      revoked_at: null,
+      cleanup_status: 'pending',
+      cleanup_attempts: 0,
+      cleanup_lock_until: null,
+      last_cleanup_error: null
+    });
+  }
+
+  // Even with >batchSize fresh albums waiting, reserved retry quota ensures failed album is cleaned in the same batch
+  const batchRes = await runCleanupBatch(env, { nowMs: baseMs, batchSize: 10 });
+  assert.equal(batchRes.claimedCount, 10);
+  assert.equal(batchRes.deletedAlbums, 10);
+  assert.equal(db.albums.has('alb_retry_fair'), false);
+  // 8 fresh (quota) + 1 retry + 1 rollover fresh = 9 fresh deleted, 3 fresh remaining
+  const remainingFresh = [...db.albums.keys()].filter((k) => k.startsWith('alb_flood_'));
+  assert.equal(remainingFresh.length, 3);
+
+  // 2. Single-item batch (batchSize=1): continuous fresh albums cannot starve aged failed retry (>= 5m)
+  db.albums.clear();
+  db.albums.set('alb_aged_retry', {
+    id: 'alb_aged_retry',
+    owner_id: null,
+    upload_token_hash: null,
+    upload_token_expires_at: null,
+    share_token_hash: 'aged_retry_hash',
+    status: 'published',
+    created_at: '2026-12-10T08:00:00.000Z',
+    updated_at: new Date(baseMs - 6 * 60_000).toISOString(), // waited 6 min (> 5m promotion threshold)
+    published_at: '2026-12-10T08:00:00.000Z',
+    expires_at: '2026-12-10T11:00:00.000Z',
+    revoked_at: null,
+    cleanup_status: 'failed',
+    cleanup_attempts: 3,
+    cleanup_lock_until: null,
+    last_cleanup_error: 'R2_DELETE_FAILED'
+  });
+  db.albums.set('alb_newer_fresh', {
+    id: 'alb_newer_fresh',
+    owner_id: null,
+    upload_token_hash: null,
+    upload_token_expires_at: null,
+    share_token_hash: 'newer_fresh_hash',
+    status: 'published',
+    created_at: new Date(baseMs - 120_000).toISOString(),
+    updated_at: new Date(baseMs - 120_000).toISOString(),
+    published_at: new Date(baseMs - 120_000).toISOString(),
+    expires_at: new Date(baseMs - 60_000).toISOString(),
+    revoked_at: null,
+    cleanup_status: 'pending',
+    cleanup_attempts: 0,
+    cleanup_lock_until: null,
+    last_cleanup_error: null
+  });
+
+  const promotedRun = await runCleanupBatch(env, { nowMs: baseMs, batchSize: 1 });
+  assert.equal(promotedRun.deletedAlbums, 1);
+  assert.equal(db.albums.has('alb_aged_retry'), false);
+  assert.equal(db.albums.has('alb_newer_fresh'), true);
+});
+
+test('Concurrent cleanup invocations never claim or double-process the same album', async () => {
+  const db = createFullMockD1();
+  const bucket = createFullMockR2();
+  const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+  for (let i = 0; i < 2; i++) {
+    db.albums.set(`alb_conc_${i}`, {
+      id: `alb_conc_${i}`,
+      owner_id: null,
+      upload_token_hash: null,
+      upload_token_expires_at: null,
+      share_token_hash: `conc_hash_${i}`,
+      status: 'published',
+      created_at: '2026-12-10T08:00:00.000Z',
+      updated_at: '2026-12-10T08:00:00.000Z',
+      published_at: '2026-12-10T08:00:00.000Z',
+      expires_at: '2026-12-10T11:00:00.000Z',
+      revoked_at: null,
+      cleanup_status: 'pending',
+      cleanup_attempts: 0,
+      cleanup_lock_until: null,
+      last_cleanup_error: null
+    });
+  }
+
+  const [r1, r2] = await Promise.all([
+    runCleanupBatch({ VAULT_DB: db, VAULT_BUCKET: bucket }, { nowMs, batchSize: 2 }),
+    runCleanupBatch({ VAULT_DB: db, VAULT_BUCKET: bucket }, { nowMs, batchSize: 2 })
+  ]);
+
+  assert.equal(r1.claimedCount + r2.claimedCount, 2);
+  assert.equal(r1.deletedAlbums + r2.deletedAlbums, 2);
+  assert.equal(db.albums.size, 0);
+});
+
 test('Rate limiter blocks excessive creation, hides raw IP, and cleanup prunes both 5m and 10m expired buckets', async () => {
   const db = createFullMockD1();
   const bucket = createFullMockR2();
@@ -809,7 +990,6 @@ test('Rate limiter blocks excessive creation, hides raw IP, and cleanup prunes b
   assert.equal(blockedRes.status, 429);
   assert.ok(blockedRes.headers.get('Retry-After'));
 
-  // Trigger a 5-minute public share miss bucket as well
   await sharePageHandler({
     request: new Request('https://imagevault.pages.dev/a/invalid_short', {
       method: 'GET',
@@ -823,7 +1003,6 @@ test('Rate limiter blocks excessive creation, hides raw IP, and cleanup prunes b
   assert.equal(serialized.includes(rawIp), false);
   assert.equal(db.rateLimits.size, 2);
 
-  // Cleanup run 2 hours later must prune both 5m and 10m expired buckets
   await runCleanupBatch(env, { nowMs: Date.now() + 2 * 60 * 60 * 1000 });
   assert.equal(db.rateLimits.size, 0);
 });
