@@ -191,14 +191,15 @@ function createFullMockD1() {
       return { results: [album], meta: { changes: 1 } };
     }
 
-    // Cleanup Single-Slot Fair Priority (batchSize = 1)
+    // Cleanup Single-Slot Fair Priority (batchSize = 1): promotes both failed & stale processing rows
     if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('WHEN cleanup_attempts = 0 THEN 0')) {
       const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, promoteCutoffIso] = params;
+      const isRetryStatus = (a) => ['failed', 'processing'].includes(a.cleanup_status);
       const isPromoted = (a) =>
-        a.cleanup_attempts === 0 || (a.cleanup_status === 'failed' && a.updated_at <= promoteCutoffIso);
+        a.cleanup_attempts === 0 || (isRetryStatus(a) && a.updated_at <= promoteCutoffIso);
       const rank = (a) => (isPromoted(a) ? 0 : 1);
       const sortKey = (a) =>
-        a.cleanup_status === 'failed' && a.updated_at <= promoteCutoffIso ? a.updated_at : a.expires_at;
+        isRetryStatus(a) && a.updated_at <= promoteCutoffIso ? a.updated_at : a.expires_at;
 
       const candidates = [...albums.values()]
         .filter((a) =>
@@ -413,7 +414,7 @@ async function readStreamBytes(stream) {
   return merged;
 }
 
-test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3h expiry) -> HTML share -> /media GET & HEAD', async () => {
+test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (1h expiry) -> HTML share -> /media GET & HEAD', async () => {
   const db = createFullMockD1();
   const bucket = createFullMockR2();
   const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
@@ -468,11 +469,11 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   );
   assert.equal(pubRes.status, 200);
   const pubBody = await pubRes.json();
-  assert.equal(pubBody.data.expiresInSeconds, 10_800);
+  assert.equal(pubBody.data.expiresInSeconds, 3_600);
 
   const publishedMs = Date.parse(pubBody.data.publishedAt);
   const expiresMs = Date.parse(pubBody.data.expiresAt);
-  assert.equal(expiresMs - publishedMs, 3 * 60 * 60 * 1000);
+  assert.equal(expiresMs - publishedMs, 60 * 60 * 1000);
 
   const shareToken = pubBody.data.sharePath.replace('/a/', '');
   assert.notEqual(shareToken, uploadToken);
@@ -586,6 +587,110 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   assert.equal(expiredMediaRes.status, 410);
 });
 
+test('1-hour expiration starts strictly from publish time, enforces immediate 410 cutoff, and cleans asynchronously', async () => {
+  const db = createFullMockD1();
+  const bucket = createFullMockR2();
+  const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
+  const realDateNow = Date.now;
+  let fakeNowMs = Date.UTC(2026, 11, 11, 10, 0, 0);
+  Date.now = () => fakeNowMs;
+
+  try {
+    // T = 10:00:00 — Create album
+    const createRes = await callApi(
+      createAlbumHandler,
+      new Request('https://imagevault.pages.dev/api/albums', { method: 'POST', headers: { 'CF-Connecting-IP': '203.0.113.55' } }),
+      env
+    );
+    assert.equal(createRes.status, 201);
+    const { album, uploadToken } = (await createRes.json()).data;
+    assert.equal(db.albums.get(album.id).expires_at, null);
+
+    // T = 10:25:00 — Upload image (25m after creation); expiration still unset
+    fakeNowMs += 25 * 60 * 1000;
+    const upRes = await callApi(
+      uploadHandler,
+      new Request(`https://imagevault.pages.dev/api/albums/${album.id}/images`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${uploadToken}`,
+          'Content-Type': 'image/png',
+          'X-Image-Filename': 'timed.png',
+          'CF-Connecting-IP': '203.0.113.55'
+        },
+        body: FIXTURES['image/png']
+      }),
+      env,
+      { albumId: album.id }
+    );
+    assert.equal(upRes.status, 201);
+    const imageId = (await upRes.json()).data.image.id;
+    assert.equal(db.albums.get(album.id).expires_at, null);
+
+    // T = 10:45:00 — Publish (45m after creation, 20m after upload) -> expires_at must be 11:45:00
+    fakeNowMs += 20 * 60 * 1000;
+    const pubRes = await callApi(
+      publishHandler,
+      new Request(`https://imagevault.pages.dev/api/albums/${album.id}/publish`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${uploadToken}`, 'CF-Connecting-IP': '203.0.113.55' }
+      }),
+      env,
+      { albumId: album.id }
+    );
+    assert.equal(pubRes.status, 200);
+    const pubData = (await pubRes.json()).data;
+    const shareToken = pubData.sharePath.replace('/a/', '');
+    assert.equal(pubData.publishedAt, '2026-12-11T10:45:00.000Z');
+    assert.equal(pubData.expiresAt, '2026-12-11T11:45:00.000Z');
+    assert.equal(pubData.expiresInSeconds, 3_600);
+
+    // T = 11:44:59 — 1h00m after creation, 1s before publish+1h -> must STILL be accessible
+    fakeNowMs = Date.UTC(2026, 11, 11, 11, 44, 59);
+    const beforeExpiryShare = await sharePageHandler({
+      request: new Request(`https://imagevault.pages.dev/a/${shareToken}`, { method: 'GET' }),
+      env,
+      params: { shareToken }
+    });
+    assert.equal(beforeExpiryShare.status, 200);
+
+    const beforeExpiryMedia = await mediaHandler({
+      request: new Request(`https://imagevault.pages.dev/media/${shareToken}/${imageId}`, { method: 'GET' }),
+      env,
+      params: { shareToken, imageId }
+    });
+    assert.equal(beforeExpiryMedia.status, 200);
+
+    // T = 11:45:00 — Exact 3600s boundary -> immediate 410 Gone even before cleanup worker runs
+    fakeNowMs = Date.UTC(2026, 11, 11, 11, 45, 0);
+    for (const method of ['GET', 'HEAD']) {
+      const shareCutoff = await sharePageHandler({
+        request: new Request(`https://imagevault.pages.dev/a/${shareToken}`, { method }),
+        env,
+        params: { shareToken }
+      });
+      assert.equal(shareCutoff.status, 410);
+
+      const mediaCutoff = await mediaHandler({
+        request: new Request(`https://imagevault.pages.dev/media/${shareToken}/${imageId}`, { method }),
+        env,
+        params: { shareToken, imageId }
+      });
+      assert.equal(mediaCutoff.status, 410);
+    }
+
+    // Cleanup worker asynchronously removes R2 objects and D1 metadata
+    const cleanupSummary = await runCleanupBatch(env, { nowMs: fakeNowMs });
+    assert.equal(cleanupSummary.deletedAlbums, 1);
+    assert.equal(cleanupSummary.deletedObjects, 1);
+    assert.equal(db.albums.has(album.id), false);
+    assert.equal(db.images.has(imageId), false);
+    assert.equal(bucket.objects.size, 0);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
 test('Empty album publish is rejected with 400 EMPTY_ALBUM and missing R2 object fails publish with 409', async () => {
   const db = createFullMockD1();
   const bucket = createFullMockR2();
@@ -653,9 +758,9 @@ test('Cleanup worker deletes expired R2 objects then cascades D1 while preservin
     upload_token_expires_at: null,
     share_token_hash: 'exp_hash',
     status: 'published',
-    created_at: '2026-12-10T08:00:00.000Z',
-    updated_at: '2026-12-10T08:00:00.000Z',
-    published_at: '2026-12-10T08:00:00.000Z',
+    created_at: '2026-12-10T10:00:00.000Z',
+    updated_at: '2026-12-10T10:00:00.000Z',
+    published_at: '2026-12-10T10:00:00.000Z',
     expires_at: '2026-12-10T11:00:00.000Z',
     revoked_at: null,
     cleanup_status: 'pending',
@@ -671,7 +776,7 @@ test('Cleanup worker deletes expired R2 objects then cascades D1 while preservin
     original_filename: 'e1.jpg',
     content_type: 'image/jpeg',
     size_bytes: 8,
-    created_at: '2026-12-10T08:00:00.000Z'
+    created_at: '2026-12-10T10:00:00.000Z'
   });
   await bucket.put('albums/alb_exp/img_e1', FIXTURES['image/jpeg'], { httpMetadata: { contentType: 'image/jpeg' } });
 
@@ -682,10 +787,10 @@ test('Cleanup worker deletes expired R2 objects then cascades D1 while preservin
     upload_token_expires_at: null,
     share_token_hash: 'live_hash',
     status: 'published',
-    created_at: '2026-12-10T11:00:00.000Z',
-    updated_at: '2026-12-10T11:00:00.000Z',
-    published_at: '2026-12-10T11:00:00.000Z',
-    expires_at: '2026-12-10T14:00:00.000Z',
+    created_at: '2026-12-10T11:30:00.000Z',
+    updated_at: '2026-12-10T11:30:00.000Z',
+    published_at: '2026-12-10T11:30:00.000Z',
+    expires_at: '2026-12-10T12:30:00.000Z',
     revoked_at: null,
     cleanup_status: 'pending',
     cleanup_attempts: 0,
@@ -700,7 +805,7 @@ test('Cleanup worker deletes expired R2 objects then cascades D1 while preservin
     original_filename: 'l1.png',
     content_type: 'image/png',
     size_bytes: 9,
-    created_at: '2026-12-10T11:00:00.000Z'
+    created_at: '2026-12-10T11:30:00.000Z'
   });
   await bucket.put('albums/alb_live/img_l1', FIXTURES['image/png'], { httpMetadata: { contentType: 'image/png' } });
 
@@ -733,9 +838,9 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
     upload_token_expires_at: null,
     share_token_hash: 'partial_hash',
     status: 'published',
-    created_at: '2026-12-10T08:00:00.000Z',
-    updated_at: '2026-12-10T08:00:00.000Z',
-    published_at: '2026-12-10T08:00:00.000Z',
+    created_at: '2026-12-10T10:00:00.000Z',
+    updated_at: '2026-12-10T10:00:00.000Z',
+    published_at: '2026-12-10T10:00:00.000Z',
     expires_at: '2026-12-10T11:00:00.000Z',
     revoked_at: null,
     cleanup_status: 'pending',
@@ -751,7 +856,7 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
     original_filename: 'p1.jpg',
     content_type: 'image/jpeg',
     size_bytes: 8,
-    created_at: '2026-12-10T08:00:00.000Z'
+    created_at: '2026-12-10T10:00:00.000Z'
   });
   db.images.set('img_p2', {
     id: 'img_p2',
@@ -761,7 +866,7 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
     original_filename: 'p2.png',
     content_type: 'image/png',
     size_bytes: 9,
-    created_at: '2026-12-10T08:01:00.000Z'
+    created_at: '2026-12-10T10:01:00.000Z'
   });
   await baseBucket.put('albums/alb_partial/img_p1', FIXTURES['image/jpeg'], { httpMetadata: { contentType: 'image/jpeg' } });
   await baseBucket.put('albums/alb_partial/img_p2', FIXTURES['image/png'], { httpMetadata: { contentType: 'image/png' } });
@@ -798,9 +903,9 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
       upload_token_expires_at: null,
       share_token_hash: 'fresh_exp_hash',
       status: 'published',
-      created_at: '2026-12-10T08:30:00.000Z',
-      updated_at: '2026-12-10T08:30:00.000Z',
-      published_at: '2026-12-10T08:30:00.000Z',
+      created_at: '2026-12-10T10:30:00.000Z',
+      updated_at: '2026-12-10T10:30:00.000Z',
+      published_at: '2026-12-10T10:30:00.000Z',
       expires_at: '2026-12-10T11:30:00.000Z',
       revoked_at: null,
       cleanup_status: 'pending',
@@ -828,7 +933,7 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids 
   }
 });
 
-test('Fair scheduling prevents failed retry starvation under continuous incoming fresh expired albums', async () => {
+test('Fair scheduling prevents starvation for both failed and stale processing albums (with expired lock)', async () => {
   const db = createFullMockD1();
   const bucket = createFullMockR2();
   const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
@@ -842,9 +947,9 @@ test('Fair scheduling prevents failed retry starvation under continuous incoming
     upload_token_expires_at: null,
     share_token_hash: 'retry_fair_hash',
     status: 'published',
-    created_at: '2026-12-10T08:00:00.000Z',
+    created_at: '2026-12-10T10:00:00.000Z',
     updated_at: '2026-12-10T11:59:00.000Z',
-    published_at: '2026-12-10T08:00:00.000Z',
+    published_at: '2026-12-10T10:00:00.000Z',
     expires_at: '2026-12-10T11:00:00.000Z',
     revoked_at: null,
     cleanup_status: 'failed',
@@ -874,33 +979,31 @@ test('Fair scheduling prevents failed retry starvation under continuous incoming
     });
   }
 
-  // Even with >batchSize fresh albums waiting, reserved retry quota ensures failed album is cleaned in the same batch
   const batchRes = await runCleanupBatch(env, { nowMs: baseMs, batchSize: 10 });
   assert.equal(batchRes.claimedCount, 10);
   assert.equal(batchRes.deletedAlbums, 10);
   assert.equal(db.albums.has('alb_retry_fair'), false);
-  // 8 fresh (quota) + 1 retry + 1 rollover fresh = 9 fresh deleted, 3 fresh remaining
   const remainingFresh = [...db.albums.keys()].filter((k) => k.startsWith('alb_flood_'));
   assert.equal(remainingFresh.length, 3);
 
-  // 2. Single-item batch (batchSize=1): continuous fresh albums cannot starve aged failed retry (>= 5m)
+  // 2. Single-item batch (batchSize=1): stale 'processing' album with expired lock must be promoted before fresh albums
   db.albums.clear();
-  db.albums.set('alb_aged_retry', {
-    id: 'alb_aged_retry',
+  db.albums.set('alb_stale_processing', {
+    id: 'alb_stale_processing',
     owner_id: null,
     upload_token_hash: null,
     upload_token_expires_at: null,
-    share_token_hash: 'aged_retry_hash',
+    share_token_hash: 'stale_proc_hash',
     status: 'published',
-    created_at: '2026-12-10T08:00:00.000Z',
-    updated_at: new Date(baseMs - 6 * 60_000).toISOString(), // waited 6 min (> 5m promotion threshold)
-    published_at: '2026-12-10T08:00:00.000Z',
-    expires_at: '2026-12-10T11:00:00.000Z',
+    created_at: '2026-12-10T09:50:00.000Z',
+    updated_at: new Date(baseMs - 6 * 60_000).toISOString(), // crashed 6m ago (>= 5m promotion)
+    published_at: '2026-12-10T09:50:00.000Z',
+    expires_at: '2026-12-10T10:50:00.000Z',
     revoked_at: null,
-    cleanup_status: 'failed',
-    cleanup_attempts: 3,
-    cleanup_lock_until: null,
-    last_cleanup_error: 'R2_DELETE_FAILED'
+    cleanup_status: 'processing',
+    cleanup_attempts: 1,
+    cleanup_lock_until: new Date(baseMs - 2 * 60_000).toISOString(), // lock expired 2m ago
+    last_cleanup_error: null
   });
   db.albums.set('alb_newer_fresh', {
     id: 'alb_newer_fresh',
@@ -920,10 +1023,35 @@ test('Fair scheduling prevents failed retry starvation under continuous incoming
     last_cleanup_error: null
   });
 
-  const promotedRun = await runCleanupBatch(env, { nowMs: baseMs, batchSize: 1 });
-  assert.equal(promotedRun.deletedAlbums, 1);
-  assert.equal(db.albums.has('alb_aged_retry'), false);
+  const stalePromotedRun = await runCleanupBatch(env, { nowMs: baseMs, batchSize: 1 });
+  assert.equal(stalePromotedRun.deletedAlbums, 1);
+  assert.equal(db.albums.has('alb_stale_processing'), false);
   assert.equal(db.albums.has('alb_newer_fresh'), true);
+
+  // 3. Active unexpired lock on 'processing' album must NEVER be overridden even if updated_at is old
+  db.albums.clear();
+  db.albums.set('alb_active_lock', {
+    id: 'alb_active_lock',
+    owner_id: null,
+    upload_token_hash: null,
+    upload_token_expires_at: null,
+    share_token_hash: 'active_lock_hash',
+    status: 'published',
+    created_at: '2026-12-10T09:50:00.000Z',
+    updated_at: new Date(baseMs - 10 * 60_000).toISOString(),
+    published_at: '2026-12-10T09:50:00.000Z',
+    expires_at: '2026-12-10T10:50:00.000Z',
+    revoked_at: null,
+    cleanup_status: 'processing',
+    cleanup_attempts: 1,
+    cleanup_lock_until: new Date(baseMs + 120_000).toISOString(), // active unexpired lock
+    last_cleanup_error: null
+  });
+
+  const activeLockRun = await runCleanupBatch(env, { nowMs: baseMs, batchSize: 1 });
+  assert.equal(activeLockRun.claimedCount, 0);
+  assert.equal(db.albums.has('alb_active_lock'), true);
+  assert.equal(db.albums.get('alb_active_lock').cleanup_attempts, 1);
 });
 
 test('Concurrent cleanup invocations never claim or double-process the same album', async () => {
@@ -939,9 +1067,9 @@ test('Concurrent cleanup invocations never claim or double-process the same albu
       upload_token_expires_at: null,
       share_token_hash: `conc_hash_${i}`,
       status: 'published',
-      created_at: '2026-12-10T08:00:00.000Z',
-      updated_at: '2026-12-10T08:00:00.000Z',
-      published_at: '2026-12-10T08:00:00.000Z',
+      created_at: '2026-12-10T10:00:00.000Z',
+      updated_at: '2026-12-10T10:00:00.000Z',
+      published_at: '2026-12-10T10:00:00.000Z',
       expires_at: '2026-12-10T11:00:00.000Z',
       revoked_at: null,
       cleanup_status: 'pending',
@@ -1007,7 +1135,7 @@ test('Rate limiter blocks excessive creation, hides raw IP, and cleanup prunes b
   assert.equal(db.rateLimits.size, 0);
 });
 
-test('Migration 0002_anonymous_album_expiration.sql preserves album_images without ON DELETE CASCADE wipe', () => {
+test('Migration 0002_anonymous_album_expiration.sql preserves album_images without ON DELETE CASCADE wipe and uses 1h backfill', () => {
   const sql = fs.readFileSync(
     path.resolve(process.cwd(), 'migrations/0002_anonymous_album_expiration.sql'),
     'utf8'
@@ -1015,6 +1143,7 @@ test('Migration 0002_anonymous_album_expiration.sql preserves album_images witho
   assert.match(sql, /CREATE TABLE album_images_backup/i);
   assert.match(sql, /DROP TABLE album_images;/i);
   assert.match(sql, /DROP TABLE albums;/i);
+  assert.match(sql, /datetime\(published_at, '\+1 hour'\)/i);
   assert.match(sql, /upload_token_hash TEXT UNIQUE/i);
   assert.match(sql, /expires_at TEXT/i);
   assert.match(sql, /cleanup_status TEXT/i);
