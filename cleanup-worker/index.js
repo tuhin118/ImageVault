@@ -1,4 +1,3 @@
-
 const DEFAULT_BATCH_SIZE = 10;
 const LOCK_LEASE_MS = 4 * 60 * 1000; // 4 minutes lease (< 5 min Cron interval)
 const RETRY_PROMOTION_AGE_MS = 5 * 60 * 1000; // Promote failed/stale processing retries waiting >= 5 min
@@ -17,10 +16,6 @@ function assertWorkerBindings(env) {
 }
 
 async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIso }) {
-  // Tier 0: Aged failed/stale-processing retries (>= 5m) always precede fresh albums
-  // Tier 1: Fresh expired albums (cleanup_attempts = 0) precede recent (< 5m) retries
-  // Tier 2: Recent retries (< 5m)
-  // Retry updated_at and fresh expires_at are kept in separate ordering columns.
   const sql = `
     UPDATE albums
     SET
@@ -42,11 +37,11 @@ async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIs
           WHEN cleanup_attempts = 0 THEN 1
           ELSE 2
         END ASC,
+        cleanup_attempts ASC,
         CASE
           WHEN cleanup_attempts > 0 THEN updated_at
           ELSE ''
         END ASC,
-        cleanup_attempts ASC,
         expires_at ASC
       LIMIT 1
     )
@@ -235,6 +230,30 @@ export async function runCleanupBatch(env, {
       .run();
   } catch (err) {
     console.error('Rate limit prune error', {
+      errorName: typeof err?.name === 'string' ? err.name : 'Error'
+    });
+  }
+
+  // Prune expired hourly usage events (> 1h) and expired/revoked admin sessions
+  try {
+    const usageCutoffIso = new Date(nowMs - RATE_LIMIT_RETENTION_MS).toISOString();
+    await db
+      .prepare('DELETE FROM upload_usage_events WHERE created_at <= ?')
+      .bind(usageCutoffIso)
+      .run();
+  } catch (err) {
+    console.error('Usage ledger prune error', {
+      errorName: typeof err?.name === 'string' ? err.name : 'Error'
+    });
+  }
+
+  try {
+    await db
+      .prepare('DELETE FROM admin_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL')
+      .bind(nowIso)
+      .run();
+  } catch (err) {
+    console.error('Admin session prune error', {
       errorName: typeof err?.name === 'string' ? err.name : 'Error'
     });
   }
