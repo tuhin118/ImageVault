@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'imagevault-';
-const CACHE_NAME = 'imagevault-shell-v1.0.4';
+const CACHE_NAME = 'imagevault-shell-v1.1.0';
 
 const CORE_SHELL_ASSETS = [
   './',
@@ -11,6 +11,7 @@ const CORE_SHELL_ASSETS = [
   './css/components.css',
   './css/animations.css',
   './js/app.js',
+  './js/cloud-admin.js',
   './js/db.js',
   './js/image-processor.js',
   './js/storage-stats.js',
