@@ -1,3 +1,4 @@
+
 const DEFAULT_BATCH_SIZE = 10;
 const LOCK_LEASE_MS = 4 * 60 * 1000; // 4 minutes lease (< 5 min Cron interval)
 const RETRY_PROMOTION_AGE_MS = 5 * 60 * 1000; // Promote failed/stale processing retries waiting >= 5 min
@@ -41,11 +42,11 @@ async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIs
           WHEN cleanup_attempts = 0 THEN 1
           ELSE 2
         END ASC,
-        cleanup_attempts ASC,
         CASE
           WHEN cleanup_attempts > 0 THEN updated_at
           ELSE ''
         END ASC,
+        cleanup_attempts ASC,
         expires_at ASC
       LIMIT 1
     )
