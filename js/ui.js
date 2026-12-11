@@ -53,9 +53,9 @@ export function renderStorageStats(stats) {
     const totalBrowser = stats.browserUsageBytes !== null
       ? `Origin usage: ${formatBytes(stats.browserUsageBytes)} / ${formatBytes(stats.quotaBytes)}.`
       : `Browser quota: ${formatBytes(stats.quotaBytes)}.`;
-    note.textContent = `${breakdown} ${totalBrowser} Cloud R2 connects in Phase 2.`;
+    note.textContent = `${breakdown} ${totalBrowser}`;
   } else {
-    note.textContent = `${breakdown} Cloud R2 connects in Phase 2.`;
+    note.textContent = breakdown;
   }
 }
 
@@ -181,6 +181,19 @@ export function openDetailModal(item, displayBlob) {
     ? `${item.type} • Animated Original`
     : `${item.type} • 1080px Preview`;
   document.getElementById('modal-meta-date').textContent = new Date(item.createdAt).toLocaleString();
+
+  const urlInput = document.getElementById('modal-cloud-url-input');
+  const copyBtn = document.getElementById('btn-copy-cloud-link');
+  const copyBadge = document.getElementById('modal-copy-badge');
+  if (item.cloudUrl) {
+    urlInput.value = item.cloudUrl;
+    copyBtn.disabled = false;
+    copyBadge.textContent = 'Published • 1h Share Link';
+  } else {
+    urlInput.value = 'Publish staged images to receive a real 1h share URL';
+    copyBtn.disabled = true;
+    copyBadge.textContent = 'Local Only • Publish to generate 1h link';
+  }
 
   modal.classList.remove('hidden');
   document.getElementById('btn-close-modal').focus();
