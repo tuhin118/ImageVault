@@ -52,6 +52,7 @@ function createMockD1(initialAlbums = []) {
   const albums = new Map(initialAlbums.map((a) => [a.id, { ...a }]));
   const images = new Map();
   const rateLimits = new Map();
+  const usageEvents = new Map();
 
   function runStatement(sql, params) {
     const normalized = sql.replace(/\s+/g, ' ').trim();
@@ -65,6 +66,47 @@ function createMockD1(initialAlbums = []) {
       }
       rateLimits.set(bucketKey, { bucket_key: bucketKey, window_start: windowStart, request_count: count });
       return { results: [{ request_count: count }], meta: { changes: 1 } };
+    }
+
+    if (normalized.startsWith('SELECT COALESCE(SUM(u.size_bytes), 0) AS used_bytes')) {
+      const [actorHash, cutoffIso, nowIso] = params;
+      const active = [...usageEvents.values()].filter((u) => {
+        if (u.actor_hash !== actorHash || u.created_at <= cutoffIso) return false;
+        const alb = albums.get(u.album_id);
+        if (!alb) return true;
+        return alb.status !== 'revoked' && (alb.expires_at === null || alb.expires_at > nowIso);
+      });
+      const usedBytes = active.reduce((sum, u) => sum + u.size_bytes, 0);
+      const oldestAt = active.length > 0 ? active.map((u) => u.created_at).sort()[0] : null;
+      return { results: [{ used_bytes: usedBytes, oldest_at: oldestAt }], meta: { changes: 0 } };
+    }
+
+    if (normalized.startsWith('INSERT INTO upload_usage_events')) {
+      const [id, actorHash, albumId, imageId, sizeBytes, nowIso, checkActor, cutoffIso, checkNow, incomingSize, limitBytes] = params;
+      const active = [...usageEvents.values()].filter((u) => {
+        if (u.actor_hash !== checkActor || u.created_at <= cutoffIso) return false;
+        const alb = albums.get(u.album_id);
+        if (!alb) return true;
+        return alb.status !== 'revoked' && (alb.expires_at === null || alb.expires_at > checkNow);
+      });
+      const currentSum = active.reduce((sum, u) => sum + u.size_bytes, 0);
+      if (currentSum + incomingSize > limitBytes) {
+        return { results: [], meta: { changes: 0 } };
+      }
+      const row = { id, actor_hash: actorHash, album_id: albumId, image_id: imageId, size_bytes: sizeBytes, created_at: nowIso };
+      usageEvents.set(id, row);
+      return { results: [row], meta: { changes: 1 } };
+    }
+
+    if (normalized.startsWith('DELETE FROM upload_usage_events WHERE image_id = ?')) {
+      let changes = 0;
+      for (const [k, v] of usageEvents.entries()) {
+        if (v.image_id === params[0]) {
+          usageEvents.delete(k);
+          changes++;
+        }
+      }
+      return { results: [], meta: { changes } };
     }
 
     if (normalized.startsWith('SELECT id, owner_id, upload_token_hash')) {
@@ -121,6 +163,7 @@ function createMockD1(initialAlbums = []) {
   return {
     albums,
     images,
+    usageEvents,
     prepare(sql) {
       let bound = [];
       const stmt = {
@@ -222,7 +265,7 @@ async function baseAlbums() {
       created_at: '2026-12-10T06:00:00.000Z',
       updated_at: '2026-12-10T06:00:00.000Z',
       published_at: '2026-12-10T06:01:00.000Z',
-      expires_at: '2026-12-10T09:01:00.000Z',
+      expires_at: '2026-12-10T07:01:00.000Z',
       revoked_at: null
     },
     {
@@ -598,7 +641,7 @@ test('13b. Multi-chunk valid upload without Content-Length preserves exact bytes
   assert.deepEqual(storedEntry.bytes, fullExpected);
 });
 
-test('14. D1 insert failure triggers R2 cleanup and masks internal DB error', async () => {
+test('14. D1 insert failure triggers R2 cleanup, rolls back hourly usage, and masks internal DB error', async () => {
   const baseDb = createMockD1(await baseAlbums());
   const db = {
     ...baseDb,
@@ -637,6 +680,7 @@ test('14. D1 insert failure triggers R2 cleanup and masks internal DB error', as
   assert.equal(bucket.putCalls, 1);
   assert.equal(bucket.deleteCalls, 1);
   assert.equal(bucket.objects.size, 0);
+  assert.equal(baseDb.usageEvents.size, 0);
 });
 
 test('14b. D1 failure followed by R2 cleanup failure returns safe error and minimal safe operational log', async () => {
@@ -710,7 +754,7 @@ test('14b. D1 failure followed by R2 cleanup failure returns safe error and mini
   }
 });
 
-test('15. R2 storage failure prevents any D1 image metadata insert', async () => {
+test('15. R2 storage failure prevents any D1 image metadata insert and rolls back usage reservation', async () => {
   const db = createMockD1(await baseAlbums());
   const failingBucket = {
     async put() { throw new Error('R2_INTERNAL: secret_bucket_node'); },
@@ -735,6 +779,7 @@ test('15. R2 storage failure prevents any D1 image metadata insert', async () =>
   assert.equal(raw.includes('R2_INTERNAL'), false);
   assert.equal(raw.includes('secret_bucket_node'), false);
   assert.equal(db.images.size, 0);
+  assert.equal(db.usageEvents.size, 0);
 });
 
 test('16. Multi-frame animated GIF89a fixture preserves all frames and exact bytes in R2', async () => {
