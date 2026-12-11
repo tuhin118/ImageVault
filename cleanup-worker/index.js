@@ -16,6 +16,10 @@ function assertWorkerBindings(env) {
 }
 
 async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIso }) {
+  // Tier 0: Aged failed/stale-processing retries (>= 5m) always precede fresh albums
+  // Tier 1: Fresh expired albums (cleanup_attempts = 0) precede recent (< 5m) retries
+  // Tier 2: Recent retries (< 5m)
+  // Retry updated_at and fresh expires_at are kept in separate ordering columns.
   const sql = `
     UPDATE albums
     SET
@@ -33,15 +37,16 @@ async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIs
         AND cleanup_status IN ('pending', 'failed', 'processing')
       ORDER BY
         CASE
-          WHEN cleanup_attempts = 0 THEN 0
-          WHEN cleanup_status IN ('failed', 'processing') AND updated_at <= ? THEN 0
-          ELSE 1
+          WHEN cleanup_status IN ('failed', 'processing') AND cleanup_attempts > 0 AND updated_at <= ? THEN 0
+          WHEN cleanup_attempts = 0 THEN 1
+          ELSE 2
         END ASC,
+        cleanup_attempts ASC,
         CASE
-          WHEN cleanup_status IN ('failed', 'processing') AND updated_at <= ? THEN updated_at
-          ELSE expires_at
+          WHEN cleanup_attempts > 0 THEN updated_at
+          ELSE ''
         END ASC,
-        cleanup_attempts ASC
+        expires_at ASC
       LIMIT 1
     )
     AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
@@ -50,7 +55,7 @@ async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIs
 
   const res = await db
     .prepare(sql)
-    .bind(lockUntilIso, nowIso, nowIso, nowIso, promoteCutoffIso, promoteCutoffIso, nowIso)
+    .bind(lockUntilIso, nowIso, nowIso, nowIso, promoteCutoffIso, nowIso)
     .all();
 
   return res?.results || [];
@@ -138,8 +143,6 @@ export async function claimExpiredAlbums(db, {
     return claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIso });
   }
 
-  // Two-lane fair scheduling with automatic capacity rollover:
-  // guarantees both newly expired albums and failed/stale retries make progress each batch.
   const retryQuota = Math.max(1, Math.floor(batchSize / 4));
   const freshQuota = batchSize - retryQuota;
 
