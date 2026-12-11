@@ -82,7 +82,7 @@ export function evaluateCors(request, env = {}) {
     headers: {
       ...baseHeaders,
       'Access-Control-Allow-Origin': normalizedRequestOrigin,
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-Image-Filename, Authorization',
       'Access-Control-Max-Age': '600'
     }
