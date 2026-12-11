@@ -6,7 +6,7 @@
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
   <title>ImageVault — Personal Media Vault</title>
-  <meta name="description" content="ImageVault v1.0 — Lightweight futuristic mobile-first PWA for fast image staging and vault management.">
+  <meta name="description" content="ImageVault v1.0 — Lightweight futuristic mobile-first PWA for fast image staging, 1h sharing, and vault administration.">
   <meta name="theme-color" content="#05070A">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -38,17 +38,26 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">ImageVault</span>
-          <span class="brand-sub">v1.0 • Phase 1 Local Staging</span>
+          <span class="brand-sub">v1.0 • Personal Vault &amp; 1h Share</span>
         </div>
       </div>
 
       <div class="topbar-actions">
+        <span id="hourly-usage-pill" class="badge badge-neon usage-pill" role="status" aria-live="polite">
+          <span id="hourly-usage-text">Hourly Usage: 0 MB / 100 MB</span>
+        </span>
         <span id="network-badge" class="status-pill status-online" role="status" aria-live="polite">
           <span class="dot"></span>
           <span id="network-text">Online</span>
         </span>
         <button id="btn-install-pwa" class="btn btn-primary btn-sm hidden" type="button">
           Install App
+        </button>
+        <button id="btn-admin-entry" class="btn btn-secondary btn-sm" type="button">
+          Admin Login
+        </button>
+        <button id="btn-admin-logout" class="btn btn-danger btn-sm hidden" type="button">
+          Logout
         </button>
       </div>
     </header>
@@ -91,8 +100,8 @@
 
         <div class="sidebar-footer">
           <div class="phase-note">
-            <strong>Phase 1 Shell</strong>
-            <p>Original, preview, and thumbnail blobs stored separately in IndexedDB. Cloud backend scheduled for Phase 2.</p>
+            <strong>ImageVault v1.0</strong>
+            <p>Local IndexedDB vault + 100 MB/hour Cloud Share (1h auto-expiration).</p>
           </div>
         </div>
       </aside>
@@ -104,7 +113,7 @@
           <div class="section-header">
             <div>
               <h1 id="heading-dashboard" class="page-title">Vault Dashboard</h1>
-              <p class="page-subtitle">Stage, preview, and inspect images locally with untouched original preservation.</p>
+              <p class="page-subtitle">Stage locally in IndexedDB and publish 1-hour encrypted-token share albums to Cloudflare.</p>
             </div>
           </div>
 
@@ -115,7 +124,7 @@
                 <h2 id="heading-storage" class="card-title">Storage Usage</h2>
                 <p class="card-subtitle">Real IndexedDB (Original + Preview + Thumb) &amp; device quota metrics</p>
               </div>
-              <span id="stat-cloud-status" class="badge badge-muted">Cloud: Phase 2 Pending</span>
+              <span id="stat-cloud-status" class="badge badge-neon">Cloud Share: 1h Policy</span>
             </div>
 
             <div class="storage-metrics">
@@ -142,9 +151,9 @@
             <div class="card-header">
               <div>
                 <h2 id="heading-upload" class="card-title">Image Upload Area</h2>
-                <p class="card-subtitle">JPEG, PNG, WebP, GIF (Animated), AVIF • Max 25 MB • Max 8192px / 50.5 MP</p>
+                <p class="card-subtitle">JPEG, PNG, WebP, GIF (Animated), AVIF • Max 25 MB/file • 100 MB/hour Cloud Allowance</p>
               </div>
-              <span class="badge badge-neon">Local Staging</span>
+              <span class="badge badge-neon">Local + Cloud Ready</span>
             </div>
 
             <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop images to stage locally">
@@ -167,6 +176,32 @@
                 <span id="upload-progress-percent">0%</span>
               </div>
               <progress id="upload-progress-bar" class="vault-progress" max="100" value="0" aria-label="Image staging progress"></progress>
+            </div>
+
+            <!-- Cloud Album Publish Panel (Preserves Local Staging + Enforces Server 100 MB/h) -->
+            <div id="cloud-share-panel" class="copy-link-box">
+              <div class="copy-link-header">
+                <span class="copy-link-title">Cloud Album Share (1-Hour Expiration)</span>
+                <span id="cloud-usage-remaining-badge" class="badge badge-muted">Remaining: 100 MB</span>
+              </div>
+              <p id="cloud-share-desc" class="helper-text">
+                Upload your locally staged original images to private R2 storage and generate a 1-hour public share link.
+              </p>
+              <div class="cloud-action-row">
+                <button id="btn-cloud-publish-staged" class="btn btn-secondary btn-sm" type="button">
+                  Upload &amp; Publish Staged Images
+                </button>
+              </div>
+              <div id="cloud-share-result" class="cloud-share-result hidden">
+                <div class="copy-input-group">
+                  <input id="cloud-share-url-input" class="text-input" type="text" readonly value="">
+                  <button id="btn-copy-cloud-share-url" class="btn btn-primary btn-sm" type="button">Copy Link</button>
+                </div>
+                <div class="cloud-share-meta-row">
+                  <span id="cloud-share-expires-text" class="helper-text"></span>
+                  <a id="link-open-cloud-share" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer">Open Share Page</a>
+                </div>
+              </div>
             </div>
           </article>
 
@@ -211,7 +246,7 @@
           <div id="gallery-grid" class="media-grid"></div>
 
           <div id="gallery-empty" class="card glass-surface empty-state">
-            <p class="empty-title">Your Phase 1 Gallery is empty</p>
+            <p class="empty-title">Your Local Gallery is empty</p>
             <p class="empty-desc">Stage images from the Dashboard to view thumbnails, dimensions, and Copy Link UI.</p>
             <button id="btn-empty-upload" class="btn btn-primary" type="button">Go to Upload Area</button>
           </div>
@@ -297,14 +332,75 @@
               </div>
 
               <div class="arch-status-box">
-                <div class="arch-line"><span>Architecture</span><strong>v1.0 • Phase 1</strong></div>
+                <div class="arch-line"><span>Architecture</span><strong>v1.0 • Cloud + PWA</strong></div>
                 <div class="arch-line"><span>Offline App Shell</span><strong class="text-neon">Active</strong></div>
-                <div class="arch-line"><span>Original Preservation</span><strong class="text-neon">IndexedDB Store</strong></div>
-                <div class="arch-line"><span>Cloud Backend (R2 / D1)</span><strong class="text-muted">Pending Phase 2</strong></div>
+                <div class="arch-line"><span>Hourly Upload Allowance</span><strong class="text-neon">100 MB / 1h</strong></div>
+                <div class="arch-line"><span>Share Expiration</span><strong class="text-neon">1 Hour (3600s)</strong></div>
                 <div class="arch-line"><span>Frontend Secrets</span><strong class="text-neon">None Stored</strong></div>
               </div>
             </article>
           </div>
+        </section>
+
+        <!-- VIEW 4: ADMIN CONSOLE (Unlocked Only by Server-Verified Admin Session) -->
+        <section id="view-admin" class="view hidden" aria-labelledby="heading-admin">
+          <div class="section-header">
+            <div>
+              <h1 id="heading-admin" class="page-title">Admin Console</h1>
+              <p class="page-subtitle">Full administrative visibility across albums, images, storage, and cleanup queue.</p>
+            </div>
+            <div class="admin-toolbar">
+              <button id="btn-admin-back" class="btn btn-ghost btn-sm" type="button">Back to Vault</button>
+              <button id="btn-admin-refresh" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+              <button id="btn-admin-cleanup" class="btn btn-primary btn-sm" type="button">Run Cleanup</button>
+              <button id="btn-admin-panel-logout" class="btn btn-danger btn-sm" type="button">Logout</button>
+            </div>
+          </div>
+
+          <article class="card glass-surface">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">System Overview &amp; Storage</h2>
+                <p id="admin-system-meta" class="card-subtitle">Loading server overview...</p>
+              </div>
+              <span class="badge badge-neon">Full Admin Access</span>
+            </div>
+
+            <div class="admin-stats-grid">
+              <div class="metric-item"><span class="metric-label">Albums (Total)</span><strong id="admin-stat-albums" class="metric-value">0</strong></div>
+              <div class="metric-item"><span class="metric-label">Uploaded Images</span><strong id="admin-stat-images" class="metric-value">0</strong></div>
+              <div class="metric-item"><span class="metric-label">Total R2 Storage</span><strong id="admin-stat-storage" class="metric-value">0 B</strong></div>
+              <div class="metric-item"><span class="metric-label">Global 1h Window</span><strong id="admin-stat-hourly" class="metric-value">0 B</strong></div>
+              <div class="metric-item"><span class="metric-label">Expired / Failed</span><strong id="admin-stat-expired" class="metric-value">0 / 0</strong></div>
+              <div class="metric-item"><span class="metric-label">Bindings (D1 / R2)</span><strong id="admin-stat-system" class="metric-value">—</strong></div>
+            </div>
+          </article>
+
+          <article class="card glass-surface">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">All Albums &amp; Share Links</h2>
+                <p class="card-subtitle">Revoke active share links or delete albums and R2 objects</p>
+              </div>
+            </div>
+            <div id="admin-albums-list" class="admin-list"></div>
+            <div id="admin-albums-empty" class="empty-state hidden">
+              <p class="empty-title">No albums in D1</p>
+            </div>
+          </article>
+
+          <article class="card glass-surface">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">All Uploaded Images</h2>
+                <p class="card-subtitle">Authenticated private R2 previews and individual image deletion</p>
+              </div>
+            </div>
+            <div id="admin-images-list" class="admin-images-grid"></div>
+            <div id="admin-images-empty" class="empty-state hidden">
+              <p class="empty-title">No uploaded images in D1</p>
+            </div>
+          </article>
         </section>
       </main>
     </div>
@@ -369,15 +465,15 @@
         <div class="copy-link-box">
           <div class="copy-link-header">
             <span class="copy-link-title">Copy Link UI</span>
-            <span class="badge badge-muted">Local Only • Phase 2 Cloud Sync Pending</span>
+            <span id="modal-copy-badge" class="badge badge-muted">Local Only • Publish to generate 1h link</span>
           </div>
           <div class="copy-input-group">
-            <input id="modal-cloud-url-input" class="text-input" type="text" readonly value="Cloud CDN URL unavailable until Phase 2 backend">
-            <button id="btn-copy-cloud-link" class="btn btn-secondary btn-sm" type="button" disabled title="Cloud CDN links activate in Phase 2">
+            <input id="modal-cloud-url-input" class="text-input" type="text" readonly value="Publish staged images to receive a real 1h share URL">
+            <button id="btn-copy-cloud-link" class="btn btn-secondary btn-sm" type="button" disabled>
               Copy URL
             </button>
           </div>
-          <p class="helper-text">No fake CDN links are generated. You can copy verified local file metadata below.</p>
+          <p class="helper-text">No fake CDN links are generated. Copy verified metadata or publish an album above.</p>
         </div>
       </div>
 
@@ -385,6 +481,34 @@
         <button id="btn-copy-meta" class="btn btn-secondary" type="button">Copy Metadata</button>
         <button id="btn-delete-item" class="btn btn-danger" type="button">Remove Staged</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Admin Login Modal -->
+  <div id="admin-login-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="heading-admin-login">
+    <div id="admin-login-backdrop" class="modal-backdrop"></div>
+    <div class="modal-dialog glass-surface">
+      <div class="modal-header">
+        <h2 id="heading-admin-login" class="modal-title">Admin Access</h2>
+        <button id="btn-close-admin-login" class="btn btn-icon" type="button" aria-label="Close admin login">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <form id="admin-login-form" class="modal-body">
+        <p class="helper-text">Enter a valid administrator access code. Sessions use HttpOnly Secure cookies.</p>
+        <label class="field-group">
+          <span class="setting-label">Admin Access Code</span>
+          <input id="admin-code-input" class="text-input" type="password" autocomplete="off" required placeholder="Enter admin access code...">
+        </label>
+        <p id="admin-login-error" class="form-error hidden" role="alert"></p>
+        <div class="modal-footer admin-modal-footer">
+          <button id="btn-admin-login-submit" class="btn btn-primary" type="submit">Login</button>
+        </div>
+      </form>
     </div>
   </div>
 
