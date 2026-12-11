@@ -1,15 +1,16 @@
-name = "imagevault"
+name = "imagevault-cleanup-worker"
+main = "index.js"
 compatibility_date = "2026-12-09"
-pages_build_output_dir = "."
 
-# Cloudflare D1 Database Binding
+# Cron Trigger runs every 5 minutes in UTC
+[triggers]
+crons = ["*/5 * * * *"]
+
 [[d1_databases]]
 binding = "VAULT_DB"
 database_name = "imagevault-db"
 database_id = "fcd90fd7-63e0-4b6e-8f61-a5532b116a92"
-migrations_dir = "migrations"
 
-# Cloudflare R2 Private Bucket Binding (keep public access disabled)
 [[r2_buckets]]
 binding = "VAULT_BUCKET"
 bucket_name = "imagevault-originals"
