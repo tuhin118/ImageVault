@@ -2,7 +2,7 @@
 
 **ImageVault** is a lightweight, mobile-first Progressive Web App (PWA) built with Cloudflare Pages, Cloudflare Pages Functions, D1, and private R2 storage.
 
-> **Current Implementation Stage:** Phase 1 + Phase 2 Step 2.2, 2.3, 3.1, 3.2, 3.3 & 3.4 (Anonymous Album Lifecycle, AI-Compatible Public Sharing & 3-Hour Expiration)  
+> **Current Implementation Stage:** Phase 1 + Phase 2 Step 2.2, 2.3, 3.1, 3.2, 3.3 & 3.4 (Anonymous Album Lifecycle, AI-Compatible Public Sharing & 1-Hour Expiration)  
 > **Status:** Implementation Pending Security Review (Not Yet Production Ready)
 
 ---
@@ -11,10 +11,10 @@
 
 1. `POST /api/albums` — Creates an anonymous `draft` album (`owner_id = NULL`) and returns a high-entropy `uploadToken` **once** (only its SHA-256 hash is stored in D1; valid for 1 hour).
 2. `POST /api/albums/{albumId}/images` — Validates `Authorization: Bearer <uploadToken>`, enforces `25 MiB` stream byte limit + binary image signature (`JPEG/PNG/WebP/GIF/AVIF`), caps each album at `20` images / `100 MiB`, stores original bytes in private R2 (`VAULT_BUCKET`), and inserts ordered metadata into D1 (`album_images`).
-3. `POST /api/albums/{albumId}/publish` — Validates `uploadToken`, ensures the album is non-empty and all objects exist in R2, invalidates `upload_token_hash`, sets `published_at` and `expires_at = published_at + 10,800s` (3 hours UTC), and returns a distinct `shareUrl` (`/a/{shareToken}`).
-4. `GET / HEAD /a/{shareToken}` — Server-rendered, JavaScript-free HTML5 page listing images in original upload order (`<img src="/media/{shareToken}/{imageId}">`), returning `410 Gone` once expired.
-5. `GET / HEAD /media/{shareToken}/{imageId}` — Streams original untouched bytes (including animated GIFs) from private R2 with `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`, returning `410 Gone` after expiration.
-6. `cleanup-worker/` — Cron Worker (`*/5 * * * *` UTC) that claims expired published albums using an atomic `cleanup_lock_until` lease, deletes R2 objects idempotently, and deletes D1 records only after all R2 deletions succeed.
+3. `POST /api/albums/{albumId}/publish` — Validates `uploadToken`, ensures the album is non-empty and all objects exist in R2, invalidates `upload_token_hash`, sets `published_at` and `expires_at = published_at + 3,600s` (1 hour UTC, counted strictly from publish time), and returns a distinct `shareUrl` (`/a/{shareToken}`).
+4. `GET / HEAD /a/{shareToken}` — Server-rendered, JavaScript-free HTML5 page listing images in original upload order (`<img src="/media/{shareToken}/{imageId}">`), returning `410 Gone` immediately once the 1-hour expiration is reached.
+5. `GET / HEAD /media/{shareToken}/{imageId}` — Streams original untouched bytes (including animated GIFs) from private R2 with `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`, returning `410 Gone` immediately after expiration.
+6. `cleanup-worker/` — Cron Worker (`*/5 * * * *` UTC) that claims expired published albums using an atomic `cleanup_lock_until` lease and fair scheduling (Two-Lane Quota + Rollover, plus 5-minute starvation promotion for both `failed` and stale-lock `processing` rows), deletes R2 objects idempotently, and deletes D1 records only after all R2 deletions succeed.
 
 ---
 
