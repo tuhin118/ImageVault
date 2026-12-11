@@ -17,7 +17,7 @@ const MAX_PAGE_LIMIT = 100;
 
 export const MAX_IMAGES_PER_ALBUM = 20;
 export const MAX_ALBUM_TOTAL_BYTES = 100 * 1024 * 1024; // 100 MiB per anonymous album
-export const PUBLISH_EXPIRATION_SECONDS = 10_800; // 3 Hours
+export const PUBLISH_EXPIRATION_SECONDS = 3_600; // 1 Hour (starts on successful publish)
 export const DRAFT_UPLOAD_TTL_SECONDS = 3_600; // 1 Hour draft upload capability window
 
 function assertNonEmptyString(value, fieldName, maxLength = 256) {
@@ -494,7 +494,7 @@ export async function deleteAlbumImageById(env, { imageId, albumId } = {}) {
   return { deleted: (res?.meta?.changes || 0) > 0 };
 }
 
-// --- Step 3.4 Anonymous Capability, 3h Expiration & Public Share Helpers ---
+// --- Step 3.4 Anonymous Capability, 1h Expiration & Public Share Helpers ---
 
 export async function createAnonymousAlbum(env, {
   id,
