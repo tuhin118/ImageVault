@@ -9,9 +9,9 @@ function getClientIp(request) {
   return 'unknown';
 }
 
-async function computePrivacyBucketKey(request, scope, windowStart) {
+async function computePrivacyBucketKey(request, scope, windowStartMs) {
   const ip = getClientIp(request);
-  const raw = `${scope}|${windowStart}|${ip}`;
+  const raw = `${scope}|${windowStartMs}|${ip}`;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
   const bytes = new Uint8Array(digest);
   let hex = '';
@@ -28,9 +28,9 @@ export async function enforceRateLimit(env, request, {
   nowMs = Date.now()
 }) {
   const db = assertD1Binding(env);
-  const windowStart = Math.floor(nowMs / windowMs);
+  const windowStart = Math.floor(nowMs / windowMs) * windowMs;
   const bucketKey = await computePrivacyBucketKey(request, scope, windowStart);
-  const retryAfterSeconds = Math.max(1, Math.ceil(((windowStart + 1) * windowMs - nowMs) / 1000));
+  const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + windowMs - nowMs) / 1000));
 
   const sql = `
     INSERT INTO rate_limits (bucket_key, window_start, request_count)
@@ -69,7 +69,7 @@ export async function enforceRateLimit(env, request, {
 
 export async function checkFailedTokenRateLimit(env, request, scope, maxMisses = 25, windowMs = 300_000, nowMs = Date.now()) {
   const db = assertD1Binding(env);
-  const windowStart = Math.floor(nowMs / windowMs);
+  const windowStart = Math.floor(nowMs / windowMs) * windowMs;
   const bucketKey = await computePrivacyBucketKey(request, scope, windowStart);
 
   try {
@@ -79,7 +79,7 @@ export async function checkFailedTokenRateLimit(env, request, scope, maxMisses =
       .first();
 
     if (row && Number(row.window_start) === windowStart && Number(row.request_count) >= maxMisses) {
-      const retryAfterSeconds = Math.max(1, Math.ceil(((windowStart + 1) * windowMs - nowMs) / 1000));
+      const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + windowMs - nowMs) / 1000));
       throw new ApiError(
         429,
         'RATE_LIMITED',
@@ -98,7 +98,7 @@ export async function checkFailedTokenRateLimit(env, request, scope, maxMisses =
 
 export async function recordFailedTokenAttempt(env, request, scope, windowMs = 300_000, nowMs = Date.now()) {
   const db = assertD1Binding(env);
-  const windowStart = Math.floor(nowMs / windowMs);
+  const windowStart = Math.floor(nowMs / windowMs) * windowMs;
   const bucketKey = await computePrivacyBucketKey(request, scope, windowStart);
 
   const sql = `
