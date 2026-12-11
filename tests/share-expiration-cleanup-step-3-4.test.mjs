@@ -99,12 +99,12 @@ function createFullMockD1() {
       return { results: [row], meta: { changes: 1 } };
     }
 
-    if (normalized.includes('FROM albums WHERE id = ?')) {
+    if (normalized.startsWith('SELECT id, owner_id, upload_token_hash') && normalized.includes('FROM albums WHERE id = ?')) {
       const row = albums.get(params[0]) || null;
       return { results: row ? [row] : [], meta: { changes: 0 } };
     }
 
-    if (normalized.includes('FROM albums WHERE share_token_hash = ?')) {
+    if (normalized.startsWith('SELECT id, owner_id, share_token_hash') && normalized.includes('FROM albums WHERE share_token_hash = ?')) {
       const match = [...albums.values()].find((a) => a.share_token_hash === params[0]) || null;
       return { results: match ? [match] : [], meta: { changes: 0 } };
     }
@@ -150,13 +150,13 @@ function createFullMockD1() {
       return { results: [row], meta: { changes: 1 } };
     }
 
-    if (normalized.includes('FROM album_images WHERE id = ? AND album_id = ?')) {
+    if (normalized.startsWith('SELECT id, album_id, position, r2_key') && normalized.includes('WHERE id = ? AND album_id = ?')) {
       const img = images.get(params[0]);
       const match = img && img.album_id === params[1] ? img : null;
       return { results: match ? [match] : [], meta: { changes: 0 } };
     }
 
-    if (normalized.includes('FROM album_images WHERE album_id = ? ORDER BY position ASC, created_at ASC')) {
+    if (normalized.startsWith('SELECT id, album_id, position, r2_key') && normalized.includes('WHERE album_id = ? ORDER BY position ASC, created_at ASC')) {
       const rows = [...images.values()]
         .filter((img) => img.album_id === params[0])
         .sort((a, b) => (a.position - b.position) || a.created_at.localeCompare(b.created_at));
@@ -201,7 +201,7 @@ function createFullMockD1() {
           && (a.cleanup_lock_until === null || a.cleanup_lock_until <= lockCheckIso)
           && ['pending', 'failed', 'processing'].includes(a.cleanup_status)
         )
-        .sort((a, b) => a.expires_at.localeCompare(b.expires_at))
+        .sort((a, b) => (a.cleanup_attempts - b.cleanup_attempts) || a.expires_at.localeCompare(b.expires_at))
         .slice(0, batchSize);
 
       for (const a of candidates) {
@@ -536,7 +536,7 @@ test('End-to-end anonymous lifecycle: create -> upload all 5 MIMEs -> publish (3
   assert.equal(expiredMediaRes.status, 410);
 });
 
-test('Empty album publish is rejected with 400 EMPTY_ALBUM', async () => {
+test('Empty album publish is rejected with 400 EMPTY_ALBUM and missing R2 object fails publish with 409', async () => {
   const db = createFullMockD1();
   const bucket = createFullMockR2();
   const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
@@ -548,7 +548,7 @@ test('Empty album publish is rejected with 400 EMPTY_ALBUM', async () => {
   );
   const { album, uploadToken } = (await createRes.json()).data;
 
-  const pubRes = await callApi(
+  const emptyPubRes = await callApi(
     publishHandler,
     new Request(`https://imagevault.pages.dev/api/albums/${album.id}/publish`, {
       method: 'POST',
@@ -557,8 +557,38 @@ test('Empty album publish is rejected with 400 EMPTY_ALBUM', async () => {
     env,
     { albumId: album.id }
   );
-  assert.equal(pubRes.status, 400);
-  assert.equal((await pubRes.json()).error.code, 'EMPTY_ALBUM');
+  assert.equal(emptyPubRes.status, 400);
+  assert.equal((await emptyPubRes.json()).error.code, 'EMPTY_ALBUM');
+
+  // Upload image then remove R2 object directly to verify publish checks R2 completeness
+  const upRes = await callApi(
+    uploadHandler,
+    new Request(`https://imagevault.pages.dev/api/albums/${album.id}/images`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${uploadToken}`,
+        'Content-Type': 'image/jpeg',
+        'X-Image-Filename': 'test.jpg'
+      },
+      body: FIXTURES['image/jpeg']
+    }),
+    env,
+    { albumId: album.id }
+  );
+  assert.equal(upRes.status, 201);
+  bucket.objects.clear();
+
+  const incompletePubRes = await callApi(
+    publishHandler,
+    new Request(`https://imagevault.pages.dev/api/albums/${album.id}/publish`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${uploadToken}` }
+    }),
+    env,
+    { albumId: album.id }
+  );
+  assert.equal(incompletePubRes.status, 409);
+  assert.equal((await incompletePubRes.json()).error.code, 'INCOMPLETE_UPLOAD');
 });
 
 test('Cleanup worker deletes expired R2 objects then cascades D1 while preserving non-expired albums', async () => {
@@ -642,7 +672,7 @@ test('Cleanup worker deletes expired R2 objects then cascades D1 while preservin
   assert.equal(secondRun.claimedCount, 0);
 });
 
-test('Cleanup worker preserves D1 on R2 failure, supports partial retry, and enforces atomic lock', async () => {
+test('Cleanup worker preserves D1 on R2 failure, supports partial retry, avoids starvation, and enforces atomic lock', async () => {
   const db = createFullMockD1();
   const baseBucket = createFullMockR2();
   const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
@@ -712,6 +742,28 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, and enf
     assert.equal(baseBucket.objects.has('albums/alb_partial/img_p1'), false);
     assert.equal(baseBucket.objects.has('albums/alb_partial/img_p2'), true);
 
+    // Add a fresh expired album; batchSize=1 must prioritize fresh (attempts=0) over failed retry (attempts=1)
+    db.albums.set('alb_fresh_exp', {
+      id: 'alb_fresh_exp',
+      owner_id: null,
+      upload_token_hash: null,
+      upload_token_expires_at: null,
+      share_token_hash: 'fresh_exp_hash',
+      status: 'published',
+      created_at: '2026-12-10T08:30:00.000Z',
+      updated_at: '2026-12-10T08:30:00.000Z',
+      published_at: '2026-12-10T08:30:00.000Z',
+      expires_at: '2026-12-10T11:30:00.000Z',
+      revoked_at: null,
+      cleanup_status: 'pending',
+      cleanup_attempts: 0,
+      cleanup_lock_until: null,
+      last_cleanup_error: null
+    });
+    const freshBatch = await runCleanupBatch({ VAULT_DB: db, VAULT_BUCKET: flakyBucket }, { nowMs: nowMs + 5000, batchSize: 1 });
+    assert.equal(freshBatch.deletedAlbums, 1);
+    assert.equal(db.albums.has('alb_fresh_exp'), false);
+
     db.albums.get('alb_partial').cleanup_lock_until = new Date(nowMs + 120_000).toISOString();
     const lockedRun = await runCleanupBatch({ VAULT_DB: db, VAULT_BUCKET: flakyBucket }, { nowMs: nowMs + 10_000 });
     assert.equal(lockedRun.claimedCount, 0);
@@ -728,7 +780,7 @@ test('Cleanup worker preserves D1 on R2 failure, supports partial retry, and enf
   }
 });
 
-test('Rate limiter blocks excessive anonymous album creation and stores only hashed IP buckets', async () => {
+test('Rate limiter blocks excessive creation, hides raw IP, and cleanup prunes both 5m and 10m expired buckets', async () => {
   const db = createFullMockD1();
   const bucket = createFullMockR2();
   const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
@@ -757,8 +809,23 @@ test('Rate limiter blocks excessive anonymous album creation and stores only has
   assert.equal(blockedRes.status, 429);
   assert.ok(blockedRes.headers.get('Retry-After'));
 
+  // Trigger a 5-minute public share miss bucket as well
+  await sharePageHandler({
+    request: new Request('https://imagevault.pages.dev/a/invalid_short', {
+      method: 'GET',
+      headers: { 'CF-Connecting-IP': rawIp }
+    }),
+    env,
+    params: { shareToken: 'invalid_short' }
+  });
+
   const serialized = JSON.stringify([...db.rateLimits.entries()]);
   assert.equal(serialized.includes(rawIp), false);
+  assert.equal(db.rateLimits.size, 2);
+
+  // Cleanup run 2 hours later must prune both 5m and 10m expired buckets
+  await runCleanupBatch(env, { nowMs: Date.now() + 2 * 60 * 60 * 1000 });
+  assert.equal(db.rateLimits.size, 0);
 });
 
 test('Migration 0002_anonymous_album_expiration.sql preserves album_images without ON DELETE CASCADE wipe', () => {
