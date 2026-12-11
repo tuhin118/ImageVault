@@ -19,6 +19,12 @@ import {
   setUploadProgress,
   showUpdateBanner
 } from './ui.js';
+import {
+  initCloudAndAdmin,
+  isAdminAuthenticated,
+  loadAdminDashboard,
+  refreshHourlyUsage
+} from './cloud-admin.js';
 
 const state = {
   items: [],
@@ -35,7 +41,6 @@ const state = {
   updateTimerId: null
 };
 
-// Defense-in-depth client-side frame protection (supplements hosts without HTTP frame headers)
 function enforceTopLevelWindow() {
   if (window.self === window.top) return true;
   try {
@@ -53,21 +58,22 @@ function enforceTopLevelWindow() {
 }
 
 function switchView(viewName) {
-  state.currentView = viewName;
-  const views = ['dashboard', 'gallery', 'settings'];
+  const target = viewName === 'admin' && !isAdminAuthenticated() ? 'dashboard' : viewName;
+  state.currentView = target;
+  const views = ['dashboard', 'gallery', 'settings', 'admin'];
 
   for (const name of views) {
     const el = document.getElementById(`view-${name}`);
-    el.classList.toggle('hidden', name !== viewName);
-    el.classList.toggle('is-active', name === viewName);
+    el.classList.toggle('hidden', name !== target);
+    el.classList.toggle('is-active', name === target);
   }
 
   document.querySelectorAll('.nav-btn[data-view]').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.view === viewName);
+    btn.classList.toggle('is-active', btn.dataset.view === target);
   });
 
-  if (window.location.hash !== `#${viewName}`) {
-    history.replaceState(null, '', `#${viewName}`);
+  if (window.location.hash !== `#${target}`) {
+    history.replaceState(null, '', `#${target}`);
   }
 }
 
@@ -162,7 +168,7 @@ async function handleFiles(fileList) {
 
     if (stagedCount > 0) {
       showToast(
-        `Staged ${stagedCount} ${stagedCount === 1 ? 'image' : 'images'} (Original preserved; Cloud sync in Phase 2).`
+        `Staged ${stagedCount} ${stagedCount === 1 ? 'image' : 'images'} locally. Ready for Gallery or 1h Cloud Publish.`
       );
     } else if (errorCount > 0) {
       showToast('No images were staged.', true);
@@ -233,6 +239,16 @@ function bindModalEvents() {
     }
   });
 
+  document.getElementById('btn-copy-cloud-link').addEventListener('click', async () => {
+    if (!state.selectedItem?.cloudUrl) return;
+    try {
+      await navigator.clipboard.writeText(state.selectedItem.cloudUrl);
+      showToast('Share URL copied.');
+    } catch {
+      showToast('Clipboard permission denied by browser.', true);
+    }
+  });
+
   document.getElementById('btn-copy-meta').addEventListener('click', async () => {
     if (!state.selectedItem) return;
     const item = state.selectedItem;
@@ -241,8 +257,7 @@ function bindModalEvents() {
       `Dimensions: ${item.width}x${item.height}`,
       `Original Size: ${formatBytes(item.originalSize)}`,
       `Format: ${item.type}`,
-      `Original Preserved: ${item.originalStored === false ? 'No (v1 legacy)' : 'Yes (IndexedDB)'}`,
-      `Status: Local Staging Only (Cloud Sync Phase 2 Pending)`
+      `Original Preserved: ${item.originalStored === false ? 'No (v1 legacy)' : 'Yes (IndexedDB)'}`
     ].join('\n');
 
     try {
@@ -450,7 +465,7 @@ function setupServiceWorker() {
         updateViaCache: 'none'
       });
       state.swRegistration = registration;
-      swStatusText.textContent = 'Active • Offline App Shell Ready (v1.0.2)';
+      swStatusText.textContent = 'Active • Offline App Shell Ready (v1.1.0)';
 
       if (registration.waiting) {
         activateWaitingWorker(registration.waiting);
@@ -469,6 +484,7 @@ function setupServiceWorker() {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible' && navigator.onLine) {
           registration.update().catch(() => {});
+          refreshHourlyUsage();
         }
       });
     } catch (err) {
@@ -517,13 +533,11 @@ async function init() {
   if (!enforceTopLevelWindow()) return;
 
   updateNetworkBadge();
-  window.addEventListener('online', updateNetworkBadge);
+  window.addEventListener('online', () => {
+    updateNetworkBadge();
+    refreshHourlyUsage();
+  });
   window.addEventListener('offline', updateNetworkBadge);
-
-  const initialHash = window.location.hash.replace('#', '');
-  if (['dashboard', 'gallery', 'settings'].includes(initialHash)) {
-    switchView(initialHash);
-  }
 
   bindNavigationAndGallery();
   bindUploadEvents();
@@ -533,6 +547,15 @@ async function init() {
   setupServiceWorker();
 
   await refreshVaultData();
+  await initCloudAndAdmin({ onSwitchView: switchView });
+
+  const initialHash = window.location.hash.replace('#', '');
+  if (initialHash === 'admin' && isAdminAuthenticated()) {
+    switchView('admin');
+    await loadAdminDashboard(switchView);
+  } else if (['dashboard', 'gallery', 'settings'].includes(initialHash)) {
+    switchView(initialHash);
+  }
 }
 
 init();
