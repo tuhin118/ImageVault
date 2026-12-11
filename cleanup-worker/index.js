@@ -1,5 +1,6 @@
 const DEFAULT_BATCH_SIZE = 10;
 const LOCK_LEASE_MS = 4 * 60 * 1000; // 4 minutes lease (< 5 min Cron interval)
+const RETRY_PROMOTION_AGE_MS = 5 * 60 * 1000; // Promote failed retries waiting >= 5 min
 const RATE_LIMIT_RETENTION_MS = 60 * 60 * 1000; // 1 hour retention
 
 function assertWorkerBindings(env) {
@@ -14,14 +15,7 @@ function assertWorkerBindings(env) {
   return { db, bucket };
 }
 
-export async function claimExpiredAlbums(db, {
-  nowMs = Date.now(),
-  batchSize = DEFAULT_BATCH_SIZE
-} = {}) {
-  const nowIso = new Date(nowMs).toISOString();
-  const lockUntilIso = new Date(nowMs + LOCK_LEASE_MS).toISOString();
-
-  // Atomic lease claim; prioritize fewer attempts so failing rows never starve fresh expirations
+async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIso }) {
   const sql = `
     UPDATE albums
     SET
@@ -37,7 +31,50 @@ export async function claimExpiredAlbums(db, {
         AND expires_at <= ?
         AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
         AND cleanup_status IN ('pending', 'failed', 'processing')
-      ORDER BY cleanup_attempts ASC, expires_at ASC
+      ORDER BY
+        CASE
+          WHEN cleanup_attempts = 0 THEN 0
+          WHEN cleanup_status = 'failed' AND updated_at <= ? THEN 0
+          ELSE 1
+        END ASC,
+        CASE
+          WHEN cleanup_status = 'failed' AND updated_at <= ? THEN updated_at
+          ELSE expires_at
+        END ASC,
+        cleanup_attempts ASC
+      LIMIT 1
+    )
+    AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
+    RETURNING id, status, expires_at, cleanup_status, cleanup_attempts, cleanup_lock_until
+  `;
+
+  const res = await db
+    .prepare(sql)
+    .bind(lockUntilIso, nowIso, nowIso, nowIso, promoteCutoffIso, promoteCutoffIso, nowIso)
+    .all();
+
+  return res?.results || [];
+}
+
+async function claimFreshLane(db, { nowIso, lockUntilIso, limit }) {
+  if (limit <= 0) return [];
+  const sql = `
+    UPDATE albums
+    SET
+      cleanup_status = 'processing',
+      cleanup_lock_until = ?,
+      cleanup_attempts = cleanup_attempts + 1,
+      updated_at = ?
+    WHERE id IN (
+      SELECT id
+      FROM albums
+      WHERE status = 'published'
+        AND expires_at IS NOT NULL
+        AND expires_at <= ?
+        AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
+        AND cleanup_status IN ('pending', 'processing')
+        AND cleanup_attempts = 0
+      ORDER BY expires_at ASC
       LIMIT ?
     )
     AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
@@ -46,10 +83,87 @@ export async function claimExpiredAlbums(db, {
 
   const res = await db
     .prepare(sql)
-    .bind(lockUntilIso, nowIso, nowIso, nowIso, batchSize, nowIso)
+    .bind(lockUntilIso, nowIso, nowIso, nowIso, limit, nowIso)
     .all();
 
   return res?.results || [];
+}
+
+async function claimRetryLane(db, { nowIso, lockUntilIso, limit }) {
+  if (limit <= 0) return [];
+  const sql = `
+    UPDATE albums
+    SET
+      cleanup_status = 'processing',
+      cleanup_lock_until = ?,
+      cleanup_attempts = cleanup_attempts + 1,
+      updated_at = ?
+    WHERE id IN (
+      SELECT id
+      FROM albums
+      WHERE status = 'published'
+        AND expires_at IS NOT NULL
+        AND expires_at <= ?
+        AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
+        AND cleanup_status IN ('pending', 'failed', 'processing')
+        AND cleanup_attempts > 0
+      ORDER BY cleanup_attempts ASC, updated_at ASC, expires_at ASC
+      LIMIT ?
+    )
+    AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
+    RETURNING id, status, expires_at, cleanup_status, cleanup_attempts, cleanup_lock_until
+  `;
+
+  const res = await db
+    .prepare(sql)
+    .bind(lockUntilIso, nowIso, nowIso, nowIso, limit, nowIso)
+    .all();
+
+  return res?.results || [];
+}
+
+export async function claimExpiredAlbums(db, {
+  nowMs = Date.now(),
+  batchSize = DEFAULT_BATCH_SIZE
+} = {}) {
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+    return [];
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const lockUntilIso = new Date(nowMs + LOCK_LEASE_MS).toISOString();
+  const promoteCutoffIso = new Date(nowMs - RETRY_PROMOTION_AGE_MS).toISOString();
+
+  if (batchSize === 1) {
+    return claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIso });
+  }
+
+  // Two-lane fair scheduling with automatic capacity rollover:
+  // guarantees both newly expired albums and failed retries make progress each batch.
+  const retryQuota = Math.max(1, Math.floor(batchSize / 4));
+  const freshQuota = batchSize - retryQuota;
+
+  const freshClaimed = await claimFreshLane(db, {
+    nowIso,
+    lockUntilIso,
+    limit: freshQuota
+  });
+
+  const remainingForRetry = batchSize - freshClaimed.length;
+  const retryClaimed = await claimRetryLane(db, {
+    nowIso,
+    lockUntilIso,
+    limit: remainingForRetry
+  });
+
+  const remainingForRollover = batchSize - freshClaimed.length - retryClaimed.length;
+  const rolloverFresh = await claimFreshLane(db, {
+    nowIso,
+    lockUntilIso,
+    limit: remainingForRollover
+  });
+
+  return [...freshClaimed, ...retryClaimed, ...rolloverFresh];
 }
 
 export async function runCleanupBatch(env, {
@@ -109,7 +223,6 @@ export async function runCleanupBatch(env, {
     }
   }
 
-  // Prune expired hashed rate-limit buckets across both 5m and 10m windows
   try {
     const retentionCutoffMs = nowMs - RATE_LIMIT_RETENTION_MS;
     await db
