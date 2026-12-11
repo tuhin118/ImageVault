@@ -1,4 +1,4 @@
--- ImageVault Phase 2 Step 3.4: Anonymous Album Capability, 3h Expiration, Cleanup & Rate Limits
+-- ImageVault Phase 2 Step 3.4: Anonymous Album Capability, 1h Expiration, Cleanup & Rate Limits
 -- Uses lossless D1-safe table rebuild (avoids ON DELETE CASCADE data loss on DROP TABLE albums)
 
 PRAGMA defer_foreign_keys = ON;
@@ -43,7 +43,7 @@ SELECT
   published_at,
   CASE
     WHEN status = 'published' AND published_at IS NOT NULL
-      THEN strftime('%Y-%m-%dT%H:%M:%fZ', datetime(published_at, '+3 hours'))
+      THEN strftime('%Y-%m-%dT%H:%M:%fZ', datetime(published_at, '+1 hour'))
     ELSE NULL
   END,
   revoked_at,
