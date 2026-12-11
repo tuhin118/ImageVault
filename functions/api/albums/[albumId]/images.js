@@ -21,6 +21,13 @@ import {
 } from '../../_lib/storage.js';
 import { enforceRateLimit } from '../../_lib/rate-limit.js';
 import {
+  computeUsageActorHash,
+  getHourlyUsage,
+  recordHourlyUploadUsage,
+  removeUsageForImage,
+  HOURLY_UPLOAD_LIMIT_BYTES
+} from '../../_lib/usage.js';
+import {
   assertAllowedMethods,
   validateQueryParams
 } from '../../_lib/validation.js';
@@ -89,6 +96,12 @@ export async function onRequest(context) {
     throw new ApiError(409, 'ALBUM_LIMIT_REACHED', 'Album total byte quota reached.');
   }
 
+  // Preliminary check of server-side 100 MB rolling hourly usage allowance
+  const preUsage = await getHourlyUsage(env, request);
+  if (preUsage.remainingBytes <= 0) {
+    throw new ApiError(413, 'HOURLY_QUOTA_EXCEEDED', 'Hourly 100 MB upload allowance exceeded.');
+  }
+
   // 6. Validate MIME, filename, stream bytes (<=25 MiB) & binary signature
   const declaredMime = parseAndValidateImageContentType(request);
   const originalFilename = validateUploadFilename(request);
@@ -98,19 +111,41 @@ export async function onRequest(context) {
     throw new ApiError(413, 'ALBUM_LIMIT_REACHED', 'Upload exceeds remaining album size quota.');
   }
 
+  if (preUsage.usedBytes + sizeBytes > HOURLY_UPLOAD_LIMIT_BYTES) {
+    throw new ApiError(413, 'HOURLY_QUOTA_EXCEEDED', 'Upload exceeds remaining 100 MB hourly allowance.');
+  }
+
   // 7. Server-side ID and private R2 key generation
   const imageId = generateImageId();
   const r2Key = buildAlbumObjectKey(albumId, imageId);
+  const actorHash = await computeUsageActorHash(request);
 
-  // 8. Store untouched original bytes in private R2 bucket
-  await putObject(env, {
-    key: r2Key,
-    body: bytes,
-    contentType,
+  // 8. Atomically reserve hourly usage quota before writing to R2 (prevents concurrent race bypass)
+  const usageReserved = await recordHourlyUploadUsage(env, {
+    id: `use_${imageId}`,
+    actorHash,
+    albumId,
+    imageId,
     sizeBytes
   });
+  if (!usageReserved) {
+    throw new ApiError(413, 'HOURLY_QUOTA_EXCEEDED', 'Upload exceeds remaining 100 MB hourly allowance.');
+  }
 
-  // 9. Atomic draft insert in D1; rollback R2 object if D1 fails or state changed
+  // 9. Store untouched original bytes in private R2 bucket; release usage slot if R2 put fails
+  try {
+    await putObject(env, {
+      key: r2Key,
+      body: bytes,
+      contentType,
+      sizeBytes
+    });
+  } catch (storageErr) {
+    await removeUsageForImage(env, imageId);
+    throw storageErr;
+  }
+
+  // 10. Atomic draft insert in D1; rollback both R2 object and usage record on failure
   let inserted;
   try {
     inserted = await addDraftAlbumImageWithToken(env, {
@@ -127,6 +162,7 @@ export async function onRequest(context) {
       throw new ApiError(409, 'ALBUM_NOT_EDITABLE', 'Album is no longer available for draft uploads.');
     }
   } catch (dbErr) {
+    await removeUsageForImage(env, imageId);
     try {
       await deleteObject(env, r2Key);
     } catch (cleanupErr) {
@@ -138,6 +174,8 @@ export async function onRequest(context) {
     throw dbErr;
   }
 
+  const updatedUsage = await getHourlyUsage(env, request);
+
   return createSuccessResponse(
     {
       image: {
@@ -148,7 +186,8 @@ export async function onRequest(context) {
         contentType: inserted.contentType,
         sizeBytes: inserted.sizeBytes,
         createdAt: inserted.createdAt
-      }
+      },
+      usage: updatedUsage
     },
     {
       status: 201,
