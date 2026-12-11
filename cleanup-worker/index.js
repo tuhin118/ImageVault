@@ -1,6 +1,6 @@
 const DEFAULT_BATCH_SIZE = 10;
 const LOCK_LEASE_MS = 4 * 60 * 1000; // 4 minutes lease (< 5 min Cron interval)
-const RATE_LIMIT_RETENTION_SECONDS = 3600;
+const RATE_LIMIT_RETENTION_MS = 60 * 60 * 1000; // 1 hour retention
 
 function assertWorkerBindings(env) {
   const db = env?.VAULT_DB;
@@ -21,7 +21,7 @@ export async function claimExpiredAlbums(db, {
   const nowIso = new Date(nowMs).toISOString();
   const lockUntilIso = new Date(nowMs + LOCK_LEASE_MS).toISOString();
 
-  // Atomic lease claim prevents concurrent Cron invocations from processing the same album
+  // Atomic lease claim; prioritize fewer attempts so failing rows never starve fresh expirations
   const sql = `
     UPDATE albums
     SET
@@ -37,7 +37,7 @@ export async function claimExpiredAlbums(db, {
         AND expires_at <= ?
         AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
         AND cleanup_status IN ('pending', 'failed', 'processing')
-      ORDER BY expires_at ASC
+      ORDER BY cleanup_attempts ASC, expires_at ASC
       LIMIT ?
     )
     AND (cleanup_lock_until IS NULL OR cleanup_lock_until <= ?)
@@ -78,7 +78,6 @@ export async function runCleanupBatch(env, {
 
     for (const img of images) {
       try {
-        // R2 delete is idempotent: already-deleted keys succeed cleanly on retry
         await bucket.delete(img.r2_key);
         summary.deletedObjects++;
       } catch (err) {
@@ -91,11 +90,9 @@ export async function runCleanupBatch(env, {
     }
 
     if (failedDeletes === 0) {
-      // Only delete D1 album after ALL R2 objects are deleted; album_images cascades cleanly
       await db.prepare('DELETE FROM albums WHERE id = ?').bind(album.id).run();
       summary.deletedAlbums++;
     } else {
-      // Preserve D1 metadata for retry; clear lock so next cron run can retry safely
       await db
         .prepare(`
           UPDATE albums
@@ -112,12 +109,12 @@ export async function runCleanupBatch(env, {
     }
   }
 
-  // Opportunistically prune old hashed rate-limit buckets so ephemeral rows never accumulate
+  // Prune expired hashed rate-limit buckets across both 5m and 10m windows
   try {
-    const oldestAllowedWindow10m = Math.floor((nowMs - RATE_LIMIT_RETENTION_SECONDS * 1000) / 600_000);
+    const retentionCutoffMs = nowMs - RATE_LIMIT_RETENTION_MS;
     await db
       .prepare('DELETE FROM rate_limits WHERE window_start < ?')
-      .bind(oldestAllowedWindow10m)
+      .bind(retentionCutoffMs)
       .run();
   } catch (err) {
     console.error('Rate limit prune error', {
