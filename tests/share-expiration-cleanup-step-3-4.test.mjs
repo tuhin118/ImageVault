@@ -44,6 +44,8 @@ function createFullMockD1() {
   const albums = new Map();
   const images = new Map();
   const rateLimits = new Map();
+  const usageEvents = new Map();
+  const adminSessions = new Map();
 
   function runStatement(sql, params) {
     const normalized = sql.replace(/\s+/g, ' ').trim();
@@ -70,6 +72,69 @@ function createFullMockD1() {
       for (const [k, v] of rateLimits.entries()) {
         if (v.window_start < threshold) {
           rateLimits.delete(k);
+          changes++;
+        }
+      }
+      return { results: [], meta: { changes } };
+    }
+
+    if (normalized.startsWith('SELECT COALESCE(SUM(u.size_bytes), 0) AS used_bytes')) {
+      const [actorHash, cutoffIso, nowIso] = params;
+      const active = [...usageEvents.values()].filter((u) => {
+        if (u.actor_hash !== actorHash || u.created_at <= cutoffIso) return false;
+        const alb = albums.get(u.album_id);
+        if (!alb) return true;
+        return alb.status !== 'revoked' && (alb.expires_at === null || alb.expires_at > nowIso);
+      });
+      const usedBytes = active.reduce((sum, u) => sum + u.size_bytes, 0);
+      const oldestAt = active.length > 0 ? active.map((u) => u.created_at).sort()[0] : null;
+      return { results: [{ used_bytes: usedBytes, oldest_at: oldestAt }], meta: { changes: 0 } };
+    }
+
+    if (normalized.startsWith('INSERT INTO upload_usage_events')) {
+      const [id, actorHash, albumId, imageId, sizeBytes, nowIso, checkActor, cutoffIso, checkNow, incomingSize, limitBytes] = params;
+      const active = [...usageEvents.values()].filter((u) => {
+        if (u.actor_hash !== checkActor || u.created_at <= cutoffIso) return false;
+        const alb = albums.get(u.album_id);
+        if (!alb) return true;
+        return alb.status !== 'revoked' && (alb.expires_at === null || alb.expires_at > checkNow);
+      });
+      const currentSum = active.reduce((sum, u) => sum + u.size_bytes, 0);
+      if (currentSum + incomingSize > limitBytes) {
+        return { results: [], meta: { changes: 0 } };
+      }
+      const row = { id, actor_hash: actorHash, album_id: albumId, image_id: imageId, size_bytes: sizeBytes, created_at: nowIso };
+      usageEvents.set(id, row);
+      return { results: [row], meta: { changes: 1 } };
+    }
+
+    if (normalized.startsWith('DELETE FROM upload_usage_events WHERE image_id = ?')) {
+      let changes = 0;
+      for (const [k, v] of usageEvents.entries()) {
+        if (v.image_id === params[0]) {
+          usageEvents.delete(k);
+          changes++;
+        }
+      }
+      return { results: [], meta: { changes } };
+    }
+
+    if (normalized.startsWith('DELETE FROM upload_usage_events WHERE created_at <= ?')) {
+      let changes = 0;
+      for (const [k, v] of usageEvents.entries()) {
+        if (v.created_at <= params[0]) {
+          usageEvents.delete(k);
+          changes++;
+        }
+      }
+      return { results: [], meta: { changes } };
+    }
+
+    if (normalized.startsWith('DELETE FROM admin_sessions')) {
+      let changes = 0;
+      for (const [id, s] of adminSessions.entries()) {
+        if (s.expires_at <= params[0] || s.revoked_at !== null) {
+          adminSessions.delete(id);
           changes++;
         }
       }
@@ -191,7 +256,6 @@ function createFullMockD1() {
       return { results: [album], meta: { changes: 1 } };
     }
 
-    // Cleanup Single-Slot Fair Priority (batchSize = 1): Tier 0 aged retries > Tier 1 fresh > Tier 2 recent retries
     if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('WHEN cleanup_attempts = 0 THEN 1')) {
       const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, promoteCutoffIso] = params;
       const getTier = (a) => {
@@ -230,7 +294,6 @@ function createFullMockD1() {
       return { results: candidates.map((c) => ({ ...c })), meta: { changes: candidates.length } };
     }
 
-    // Cleanup Fresh Lane (batchSize >= 2)
     if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('AND cleanup_attempts = 0')) {
       const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, limit] = params;
       const candidates = [...albums.values()]
@@ -254,7 +317,6 @@ function createFullMockD1() {
       return { results: candidates.map((c) => ({ ...c })), meta: { changes: candidates.length } };
     }
 
-    // Cleanup Retry Lane (batchSize >= 2)
     if (normalized.startsWith("UPDATE albums SET cleanup_status = 'processing'") && normalized.includes('AND cleanup_attempts > 0')) {
       const [lockUntilIso, nowIso, expCheckIso, lockCheckIso, limit] = params;
       const candidates = [...albums.values()]
@@ -310,6 +372,8 @@ function createFullMockD1() {
     albums,
     images,
     rateLimits,
+    usageEvents,
+    adminSessions,
     prepare(sql) {
       let bound = [];
       const stmt = {
@@ -942,7 +1006,6 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
   const env = { VAULT_DB: db, VAULT_BUCKET: bucket };
   const baseMs = Date.UTC(2026, 11, 10, 12, 0, 0);
 
-  // 1. Multi-item batch (batchSize=10): 12 fresh expired albums + 1 failed retry album
   db.albums.set('alb_retry_fair', {
     id: 'alb_retry_fair',
     owner_id: null,
@@ -989,7 +1052,6 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
   const remainingFresh = [...db.albums.keys()].filter((k) => k.startsWith('alb_flood_'));
   assert.equal(remainingFresh.length, 3);
 
-  // 2. Single-item batch (batchSize=1): aged stale 'processing' retry beats fresh albums even when fresh expires_at is much older than retry updated_at
   db.albums.clear();
   db.albums.set('alb_stale_processing', {
     id: 'alb_stale_processing',
@@ -999,17 +1061,17 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
     share_token_hash: 'stale_proc_hash',
     status: 'published',
     created_at: '2026-12-10T09:50:00.000Z',
-    updated_at: new Date(baseMs - 6 * 60_000).toISOString(), // 11:54:00Z
+    updated_at: new Date(baseMs - 6 * 60_000).toISOString(),
     published_at: '2026-12-10T09:50:00.000Z',
     expires_at: '2026-12-10T10:50:00.000Z',
     revoked_at: null,
     cleanup_status: 'processing',
     cleanup_attempts: 1,
-    cleanup_lock_until: new Date(baseMs - 2 * 60_000).toISOString(), // lock expired 2m ago
+    cleanup_lock_until: new Date(baseMs - 2 * 60_000).toISOString(),
     last_cleanup_error: null
   });
   for (let i = 0; i < 2; i++) {
-    const muchOlderExpiresAt = new Date(baseMs - (120 - i) * 60_000).toISOString(); // 10:00Z, 10:01Z (older than 11:54Z!)
+    const muchOlderExpiresAt = new Date(baseMs - (120 - i) * 60_000).toISOString();
     db.albums.set(`alb_older_fresh_proc_${i}`, {
       id: `alb_older_fresh_proc_${i}`,
       owner_id: null,
@@ -1035,7 +1097,6 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
   assert.equal(db.albums.has('alb_older_fresh_proc_0'), true);
   assert.equal(db.albums.has('alb_older_fresh_proc_1'), true);
 
-  // 3. Single-item batch (batchSize=1): aged 'failed' retry beats fresh albums even when fresh expires_at is much older than retry updated_at
   db.albums.clear();
   db.albums.set('alb_aged_failed', {
     id: 'alb_aged_failed',
@@ -1045,7 +1106,7 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
     share_token_hash: 'aged_failed_hash',
     status: 'published',
     created_at: '2026-12-10T09:50:00.000Z',
-    updated_at: new Date(baseMs - 6 * 60_000).toISOString(), // 11:54:00Z
+    updated_at: new Date(baseMs - 6 * 60_000).toISOString(),
     published_at: '2026-12-10T09:50:00.000Z',
     expires_at: '2026-12-10T10:50:00.000Z',
     revoked_at: null,
@@ -1055,7 +1116,7 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
     last_cleanup_error: 'R2_DELETE_FAILED'
   });
   for (let i = 0; i < 2; i++) {
-    const muchOlderExpiresAt = new Date(baseMs - (120 - i) * 60_000).toISOString(); // 10:00Z, 10:01Z
+    const muchOlderExpiresAt = new Date(baseMs - (120 - i) * 60_000).toISOString();
     db.albums.set(`alb_older_fresh_fail_${i}`, {
       id: `alb_older_fresh_fail_${i}`,
       owner_id: null,
@@ -1081,7 +1142,6 @@ test('Fair scheduling prevents starvation for both failed and stale processing a
   assert.equal(db.albums.has('alb_older_fresh_fail_0'), true);
   assert.equal(db.albums.has('alb_older_fresh_fail_1'), true);
 
-  // 4. Active unexpired lock on 'processing' album must NEVER be overridden even if updated_at is old
   db.albums.clear();
   db.albums.set('alb_active_lock', {
     id: 'alb_active_lock',
