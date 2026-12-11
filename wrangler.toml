@@ -1,10 +1,7 @@
-name = "imagevault-cleanup-worker"
-main = "index.js"
-compatibility_date = "2026-12-09"
 
-# Cron Trigger runs every 5 minutes in UTC
-[triggers]
-crons = ["*/5 * * * *"]
+name = "imagevault"
+compatibility_date = "2026-12-09"
+pages_build_output_dir = "."
 
 [[d1_databases]]
 binding = "VAULT_DB"
