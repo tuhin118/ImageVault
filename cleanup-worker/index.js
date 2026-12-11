@@ -1,6 +1,6 @@
 const DEFAULT_BATCH_SIZE = 10;
 const LOCK_LEASE_MS = 4 * 60 * 1000; // 4 minutes lease (< 5 min Cron interval)
-const RETRY_PROMOTION_AGE_MS = 5 * 60 * 1000; // Promote failed retries waiting >= 5 min
+const RETRY_PROMOTION_AGE_MS = 5 * 60 * 1000; // Promote failed/stale processing retries waiting >= 5 min
 const RATE_LIMIT_RETENTION_MS = 60 * 60 * 1000; // 1 hour retention
 
 function assertWorkerBindings(env) {
@@ -34,11 +34,11 @@ async function claimSingleSlotFairly(db, { nowIso, lockUntilIso, promoteCutoffIs
       ORDER BY
         CASE
           WHEN cleanup_attempts = 0 THEN 0
-          WHEN cleanup_status = 'failed' AND updated_at <= ? THEN 0
+          WHEN cleanup_status IN ('failed', 'processing') AND updated_at <= ? THEN 0
           ELSE 1
         END ASC,
         CASE
-          WHEN cleanup_status = 'failed' AND updated_at <= ? THEN updated_at
+          WHEN cleanup_status IN ('failed', 'processing') AND updated_at <= ? THEN updated_at
           ELSE expires_at
         END ASC,
         cleanup_attempts ASC
@@ -139,7 +139,7 @@ export async function claimExpiredAlbums(db, {
   }
 
   // Two-lane fair scheduling with automatic capacity rollover:
-  // guarantees both newly expired albums and failed retries make progress each batch.
+  // guarantees both newly expired albums and failed/stale retries make progress each batch.
   const retryQuota = Math.max(1, Math.floor(batchSize / 4));
   const freshQuota = batchSize - retryQuota;
 
