@@ -1,18 +1,16 @@
+
 name = "imagevault-cleanup-worker"
 main = "index.js"
 compatibility_date = "2026-12-09"
 
-# Cron Trigger runs every 5 minutes in UTC
 [triggers]
 crons = ["*/5 * * * *"]
 
-# Replace <CLOUDFLARE_D1_DATABASE_ID> with the same real D1 Database ID used by ImageVault
 [[d1_databases]]
 binding = "VAULT_DB"
 database_name = "imagevault-db"
-database_id = "<CLOUDFLARE_D1_DATABASE_ID>"
+database_id = "fcd90fd7-63e0-4b6e-8f61-a5532b116a92"
 
-# Must bind the same private R2 bucket
 [[r2_buckets]]
 binding = "VAULT_BUCKET"
 bucket_name = "imagevault-originals"
